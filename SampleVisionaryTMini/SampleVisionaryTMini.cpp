@@ -490,6 +490,7 @@ short Crane_ID;
 
 //Job information 1,2
 bool Offload_Cycle = false, Mount_Cycle = false;
+
 bool Job_Pos_B = false, Job_Pos_S = false, Job_Pos_C = false;
 bool SPRD_TWL_Locked = false, SPRD_TWL_Unlocked = false, SPRD_Landed = false;
 
