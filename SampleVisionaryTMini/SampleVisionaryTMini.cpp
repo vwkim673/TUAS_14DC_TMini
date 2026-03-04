@@ -127,6 +127,7 @@ Initial Release: 2025.12.02
 #endif
 
 #include <open3d/Open3D.h>
+#include <Eigen/Dense>
 
 #include "GlobalVar.h"
 #include "DataStack.h"
@@ -152,7 +153,7 @@ const float iouThreshold = 0.45f;   // Match Ultralytics default IoU threshold
 *	Added CLPS OK (chassis-container separation detection logic)
 */
 
-const std::string program_version = "1.0";
+const std::string program_version = "1.2";
 const std::vector<std::string> class_names = { "hole", "cone", "land", "igh", "ighs", "cstf", "csts", "cstb", "cstsl" };
 
 void logMessage(const std::string& message);
@@ -408,6 +409,8 @@ bool DEBUG_CONVERT_PCL_RANGE = false;
 
 bool ENALBE_RESTART_APPLICATION = false;
 bool ENABLE_SAVE_LOG_BIT = false;
+bool ENABLE_PRESET_VISUAL_ON_STREAM = false;
+bool ENABLE_IMAGE_LOGGING_ONLY = false;
 
 std::string CURRENT_SENSOR_POSITION = "FRONT";
 bool DIRECTION_FRONT_IS_RIGHT = false; //current sample. TODO: need to read from INI.
@@ -491,6 +494,7 @@ short Crane_ID;
 //Job information 1,2
 bool Offload_Cycle = false, Mount_Cycle = false;
 
+bool Crane_Type_A = false;
 bool Job_Pos_B = false, Job_Pos_S = false, Job_Pos_C = false;
 bool SPRD_TWL_Locked = false, SPRD_TWL_Unlocked = false, SPRD_Landed = false;
 
@@ -717,42 +721,90 @@ auto pDataHandler = std::make_shared<VisionaryTMiniData>();
 VisionaryDataStream dataStream(pDataHandler);
 VisionaryControl visionaryControl;
 
-class ThreadSafeQueue
+//Save Update 2026.03.04
+struct SaveTask
 {
+	cv::Mat oImage;
+	cv::Mat resImage;
+	pcl::PointCloud<pcl::PointXYZ>::ConstPtr cloud; //pointer not value
+	bool isJobLog;
+	std::string msg;
+	std::chrono::system_clock::time_point frameTime;
+
+	SaveTask() = default;
+
+	// Constructor matching the usage: SaveTask(img, res_img, pcPointCloud, true, std::move(msg), ts);
+	SaveTask(const cv::Mat& oImg,
+		const cv::Mat& rImg,
+		const pcl::PointCloud<pcl::PointXYZ>::ConstPtr& cld,
+		bool jobLog,
+		std::string&& message,
+		std::chrono::system_clock::time_point time)
+		: oImage(oImg.clone()),
+		resImage(rImg.clone()),
+		cloud(cld),
+		isJobLog(jobLog),
+		msg(std::move(message)),
+		frameTime(time)
+	{
+	}
+};
+
+class ThreadSafeQueue {
 private:
-	std::queue <std::tuple<cv::Mat, cv::Mat, pcl::PointCloud<pcl::PointXYZ>, bool, std::string, std::chrono::system_clock::time_point>> queue;
-	std::mutex mtx;
+	std::queue<SaveTask> q;
+	mutable std::mutex mtx;
 	std::condition_variable cv;
+	bool stopping = false;
 
 public:
-	void push(std::tuple<cv::Mat, cv::Mat, pcl::PointCloud<pcl::PointXYZ>, bool, std::string, std::chrono::system_clock::time_point> value) {
-		std::lock_guard<std::mutex> lock(mtx);
-		queue.push(value);
-		cv.notify_one(); // Notify the consumer
+	void push(SaveTask&& task) {
+		{
+			std::lock_guard<std::mutex> lock(mtx);
+			q.push(std::move(task));
+		}
+		cv.notify_one();
 	}
 
-	// Pop element from the queue (blocks if empty)
-	std::tuple<cv::Mat, cv::Mat, pcl::PointCloud<pcl::PointXYZ>, bool, std::string, std::chrono::system_clock::time_point> pop() {
+	// Blocks until an item exists OR stop() is called.
+	bool pop(SaveTask& out) {
 		std::unique_lock<std::mutex> lock(mtx);
-		cv.wait(lock, [this] { return !queue.empty(); }); // Wait until queue is non-empty
-		std::tuple<cv::Mat, cv::Mat, pcl::PointCloud<pcl::PointXYZ>, bool, std::string, std::chrono::system_clock::time_point> value = queue.front();
-		queue.pop();
-		return value;
+		cv.wait(lock, [&] { return stopping || !q.empty(); });
+		if (stopping && q.empty()) return false;
+		out = std::move(q.front());
+		q.pop();
+		return true;
 	}
 
-	int GetQueueLen()
-	{
+	// Optional: batch drain
+	bool try_pop(SaveTask& out) {
 		std::lock_guard<std::mutex> lock(mtx);
-		return queue.size();
+		if (q.empty()) return false;
+		out = std::move(q.front());
+		q.pop();
+		return true;
+	}
+
+	void stop() {
+		{
+			std::lock_guard<std::mutex> lock(mtx);
+			stopping = true;
+		}
+		cv.notify_all();
+	}
+
+	size_t size() const {
+		std::lock_guard<std::mutex> lock(mtx);
+		return q.size();
 	}
 
 	void clear() {
 		std::lock_guard<std::mutex> lock(mtx);
-		while (!queue.empty()) {
-			queue.pop();
-		}
+		while (!q.empty()) q.pop();
 	}
 };
+
+
 ThreadSafeQueue tsq;
 
 DataStack dataStack;
@@ -1114,6 +1166,9 @@ auto parseINI(string path) -> bool
 		PROB_LIMIT = std::stoi(inidata.get("SYSTEM").get("PROB_LIMIT"));
 		ENABLE_SAVE_LOG_BIT = inidata.get("SYSTEM").get("ENABLE_SAVE_LOG_BIT") == "1" ? true : false;
 		ENALBE_RESTART_APPLICATION = inidata.get("SYSTEM").get("ENABLE_RESTART_APPLICATION") == "1" ? true : false;
+
+		ENABLE_PRESET_VISUAL_ON_STREAM = inidata.get("SYSTEM").get("ENABLE_PRESET_VISUAL_ON_STREAM") == "1" ? true : false;
+		ENABLE_IMAGE_LOGGING_ONLY = inidata.get("SYSTEM").get("ENABLE_IMAGE_LOGGING_ONLY") == "1" ? true : false;
 
 		onnx_model_path = inidata.get("MODEL").get("ONNX_PATH");
 		logMessage("onnx model path: " + onnx_model_path);
@@ -1876,6 +1931,8 @@ void parseCommand(char recvbuf[])
 			CHS_CST = (bool)byte6[4];
 			CHS_IGH = (bool)byte6[5];
 
+			Crane_Type_A = (bool)byte6[7];
+
 			bool tmp_newjobpulse = (bool)byte5[7];
 			if (tmp_newjobpulse && tmp_newjobpulse != NewJobPulse)
 			{
@@ -1983,15 +2040,15 @@ void parseCommand(char recvbuf[])
 				//streaming thread will be triggered from tmini_ctrl thread.
 				
 				//Create necessary job result folders and specify names.
-				//job_result_folder_name = std::string("JOB_LOG/");
-				//createDirectory_ifexists(job_result_folder_name);
+				job_result_folder_name = std::string("JOB_LOG/");
+				createDirectory_ifexists(job_result_folder_name);
 				//job_result_folder_name += std::string("Lane") + std::to_string(target_lane_number) + "/";
 				//createDirectory_ifexists(job_result_folder_name);
 
 				
-				//job_result_folder_name.append(job_name);
-				//job_result_folder_name.append("_JOBLOG");
-				//createDirectory_ifexists(job_result_folder_name);
+				job_result_folder_name.append(job_name);
+				job_result_folder_name.append("_JOBLOG");
+				createDirectory_ifexists(job_result_folder_name);
 
 				//images, pointcloud
 				//createDirectory_ifexists(job_result_folder_name + "/Image");
@@ -2084,7 +2141,7 @@ void parseCommand(char recvbuf[])
 				logMessage("Deleting save logs as per command.");
 
 				//stop any files on queue
-				if (tsq.GetQueueLen() > 0)
+				if (tsq.size() > 0)
 				{
 					tsq.clear();
 					logMessage("Cleared Thread Safe Queue.");
@@ -2165,7 +2222,7 @@ void parseCommand(char recvbuf[])
 
 				if (ENALBE_RESTART_APPLICATION)
 				{
-					if (trigger_terminate && tsq.GetQueueLen() == 0)
+					if (trigger_terminate && tsq.size() == 0)
 					{
 						logMessage("Triggered Application Termination!");
 
@@ -2607,7 +2664,7 @@ auto get_valid_max_x(pcl::PointCloud<pcl::PointXYZ>::Ptr input) -> int
 	{
 		pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 		auto val = pc_passThrough(input, cx - 40, cx, "x", slice_);
-		//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+		//if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 		if (val)
 		{
 			if (slice_->points.size() > 30)
@@ -2639,7 +2696,7 @@ auto get_valid_min_x(pcl::PointCloud<pcl::PointXYZ>::Ptr input) -> int
 	{
 		pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 		auto val = pc_passThrough(input, cx, cx + 40, "x", slice_);
-		//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+		//if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 		if (val)
 		{
 			if (slice_->points.size() > 30)
@@ -2698,7 +2755,7 @@ auto get_valid_max_z(pcl::PointCloud<pcl::PointXYZ>::Ptr input) -> int
 	{
 		pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 		auto val = pc_passThrough(input, cz - 40, cz, "z", slice_);
-		//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+		//if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 		if (val)
 		{
 			if (slice_->points.size() > 30)
@@ -2730,7 +2787,7 @@ auto get_valid_min_z(pcl::PointCloud<pcl::PointXYZ>::Ptr input) -> int
 	{
 		pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 		auto val = pc_passThrough(input, cz, cz + 40, "z", slice_);
-		//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+		//if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 		if (val)
 		{
 			if (slice_->points.size() > 30)
@@ -2913,7 +2970,7 @@ auto map_box_to_pc_noisefiltertest(pcl::PointCloud<pcl::PointXYZ>::Ptr pointClou
 			}
 		}
 	}
-	if (save_path != "") pcl::io::savePLYFileBinary(save_path + "_no_filter" + std::to_string(res_cloud->points.size()) + ".ply", *res_cloud);
+	if (save_path != "") pcl::io::savePCDFileBinaryCompressed(save_path + "_no_filter" + std::to_string(res_cloud->points.size()) + ".pcd", *res_cloud);
 
 	//logMessage("map size: " + std::to_string(res_cloud->points.size()));
 	pcl::PointCloud<pcl::PointXYZ>::Ptr nf_out(new pcl::PointCloud <pcl::PointXYZ>);
@@ -2921,8 +2978,8 @@ auto map_box_to_pc_noisefiltertest(pcl::PointCloud<pcl::PointXYZ>::Ptr pointClou
 	int nf_index = -1;
 	//nf1: 30, 0.1
 	pcl::PointCloud<pcl::PointXYZ>::Ptr nf_cloud1(new pcl::PointCloud <pcl::PointXYZ>);
-	nf_cloud1 = open3d_NoiseFilter(res_cloud, 30, 1.0);
-	if (save_path != "") pcl::io::savePLYFileBinary(save_path + "_nf30_1.0_pc_" + std::to_string(nf_cloud1->points.size()) + ".ply", *nf_cloud1);
+	//nf_cloud1 = open3d_NoiseFilter(res_cloud, 30, 1.0);
+	//if (save_path != "") pcl::io::savePCDFileBinaryCompressed(save_path + "_nf30_1.0_pc_" + std::to_string(nf_cloud1->points.size()) + ".pcd", *nf_cloud1);
 	if (nf_cloud1->points.size() > 0)
 	{
 		max_points = nf_cloud1->points.size();
@@ -2935,7 +2992,7 @@ auto map_box_to_pc_noisefiltertest(pcl::PointCloud<pcl::PointXYZ>::Ptr pointClou
 		nf_index = 0;
 	}
 
-	if (save_path != "") pcl::io::savePLYFileBinary(save_path + "_nf_out_i_" + std::to_string(nf_index) + ".ply", *nf_out);
+	if (save_path != "") pcl::io::savePCDFileBinaryCompressed(save_path + "_nf_out_i_" + std::to_string(nf_index) + ".pcd", *nf_out);
 
 	return nf_out;
 }
@@ -2997,12 +3054,60 @@ pcl::PointCloud<pcl::PointXYZ>::Ptr makePCL_PointCloud(pcl::PointCloud<pcl::Poin
 	//auto dur = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now() - dt_now).count();
 	//std::cout << "make dur ms: " << std::to_string(dur) << std::endl;
 
-	//pcl::io::savePLYFileBinary("temp.ply", *pointCloud);
+	//pcl::io::savePCDFileBinaryCompressed("temp.pcd", *pointCloud);
 	return pointCloud;
 }
 
+struct ContainerCorners {
+	pcl::PointXYZ lower_left;
+	pcl::PointXYZ lower_right;
+	bool found = false;
+};
 
+ContainerCorners findStableCorners(pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_voxel) {
+	ContainerCorners results;
+	if (!cloud_voxel || cloud_voxel->empty()) return results;
 
+	// 1. 인덱스 벡터 생성 (데이터 복사 방지)
+	std::vector<int> indices(cloud_voxel->size());
+	std::iota(indices.begin(), indices.end(), 0);
+
+	// 2. Y축 기준 인덱스 정렬 (바닥 찾기)
+	std::sort(indices.begin(), indices.end(), [&](int i, int j) {
+		return cloud_voxel->points[i].y < cloud_voxel->points[j].y;
+		});
+
+	// 하위 2% 지점의 Y값을 기준(Baseline)으로 설정 (노이즈 회피)
+	size_t noise_offset = indices.size() * 0.02;
+	float baseline_y = cloud_voxel->points[indices[noise_offset]].y;
+
+	// 3. X축 기준 인덱스 정렬 (좌/우 찾기)
+	std::sort(indices.begin(), indices.end(), [&](int i, int j) {
+		return cloud_voxel->points[i].x < cloud_voxel->points[j].x;
+		});
+
+	// 좌/우 상위 5% 데이터의 평균 계산
+	size_t edge_count = std::max((size_t)1, (size_t)(indices.size() * 0.05));
+
+	float sum_left_x = 0, sum_right_x = 0;
+	for (size_t i = 0; i < edge_count; ++i) {
+		sum_left_x += cloud_voxel->points[indices[i]].x;
+		sum_right_x += cloud_voxel->points[indices[indices.size() - 1 - i]].x;
+	}
+
+	float final_left_x = sum_left_x / edge_count;
+	float final_right_x = sum_right_x / edge_count;
+	float final_bottom_y = baseline_y; // 바닥은 기준점 사용
+
+	// Z값은 중앙값 또는 평균값 사용
+	float avg_z = cloud_voxel->points[indices[indices.size() / 2]].z;
+
+	results.lower_left = pcl::PointXYZ(final_left_x, final_bottom_y, avg_z);
+	results.lower_right = pcl::PointXYZ(final_right_x, final_bottom_y, avg_z);
+	results.found = true;
+
+	return results;
+}
 
 //PointCloud :: Hole Detection
 pcl::PointXYZ pc_hole_detection(const pcl::PointCloud<pcl::PointXYZ>::Ptr& pcInput, bool isLeftSide, std::string save_path)
@@ -3054,7 +3159,7 @@ pcl::PointXYZ pc_hole_detection(const pcl::PointCloud<pcl::PointXYZ>::Ptr& pcInp
 		//logMessage("mostPoints z: " + std::to_string(mostPoints_z_slice->points.size()));
 		if (mostPoints_z_slice->points.size() > 0)
 		{
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_mostPointsZ_" + std::to_string(mostPoints_z_slice->points.size()) + ".ply", *mostPoints_z_slice);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_mostPointsZ_" + std::to_string(mostPoints_z_slice->points.size()) + ".pcd", *mostPoints_z_slice);
 
 			//slice through y,
 			int maxY, minY;
@@ -3079,7 +3184,7 @@ pcl::PointXYZ pc_hole_detection(const pcl::PointCloud<pcl::PointXYZ>::Ptr& pcInp
 				//slice through x,
 				if (slice_y->points.size() > 0)
 				{
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_mpz_slice_y_" + std::to_string(y_index) + ".ply", *slice_y);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_mpz_slice_y_" + std::to_string(y_index) + ".pcd", *slice_y);
 
 					int maxX, minX;
 					get_max_min_x(slice_y, ref(maxX), ref(minX));
@@ -3152,7 +3257,7 @@ pcl::PointXYZ pc_hole_detection(const pcl::PointCloud<pcl::PointXYZ>::Ptr& pcInp
 				{
 					hole_center_points->points.push_back(pcl::PointXYZ(hc_x, minY, minZ));
 				}
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_hole_center_points_count_" + std::to_string(hole_center_by_y.size()) + ".ply", *hole_center_points);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_hole_center_points_count_" + std::to_string(hole_center_by_y.size()) + ".pcd", *hole_center_points);
 
 				double hole_center = static_cast<double>(std::accumulate(hole_center_by_y.begin(), hole_center_by_y.end(), 0)) / hole_center_by_y.size();
 
@@ -3218,142 +3323,56 @@ pcl::PointXYZ pc_hole_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_hole_filter_x(new pcl::PointCloud<pcl::PointXYZ>);
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_hole_filtered(new pcl::PointCloud<pcl::PointXYZ>);
-		local_min_z = get_valid_min_z(pcInput);
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pre_init_hole_" + std::to_string(local_min_z) + ".ply", *pcInput);
-		if (!target_on_right)
-		{
-			//max x
-			local_max_x = get_valid_max_x(pcInput);
-			auto val = pc_passThrough(pcInput, local_max_x - 200, local_max_x + 100, "x", init_hole_filter_x);
-			val = pc_passThrough(init_hole_filter_x, local_min_z - 100, local_min_z + 200, "z", init_hole_filtered);
+		pcl::PointCloud<pcl::PointXYZ>::Ptr init_hole_filtered_z(new pcl::PointCloud<pcl::PointXYZ>);
 
+		local_min_z = get_valid_min_z(pcInput);
+		pc_passThrough(pcInput, local_min_z, local_min_z + 50, "z", init_hole_filtered_z);
+
+		if (!target_on_right) //Front Sensor.
+		{
+			//min x - 178mm Length.
+			local_min_x = get_valid_min_x(init_hole_filtered_z);
+			auto val = pc_passThrough(init_hole_filtered_z, local_min_x - 30, local_min_x + 200, "x", init_hole_filter_x);
 		}
 		else
 		{
-			//min x
-			local_min_x = get_valid_min_x(pcInput);
-			auto val = pc_passThrough(pcInput, local_min_x - 100, local_min_x + 200, "x", init_hole_filter_x);
-			val = pc_passThrough(init_hole_filter_x, local_min_z - 100, local_min_z + 200, "z", init_hole_filtered);
+			//max x
+			local_max_x = get_valid_max_x(init_hole_filtered_z);
+			auto val = pc_passThrough(init_hole_filtered_z, local_max_x - 200, local_max_x + 30, "x", init_hole_filter_x);
 		}
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_init_hole_filtered.ply", *init_hole_filtered);
 
-		//Get Y slices :: 20 height slices.
-		//Cornercastings height = usually 120mm.
+		//voxel here?
+		pcl::PointCloud<pcl::PointXYZ>::Ptr voxel_hole(new pcl::PointCloud<pcl::PointXYZ>);
+		pc_VoxelDown(init_hole_filter_x, 3.0f, 3.0f, 3.0f, voxel_hole);
 
-		int y_slice_height = 20;
+		//pcl::copyPointCloud(*init_hole_filter_x, *init_hole_filtered);
 
-		int minY, maxY;
-		get_max_min_y(init_hole_filtered, ref(maxY), ref(minY));
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_init_hole_filtered.pcd", *voxel_hole);
 
-		std::vector<pcl::PointXYZ> target_points = {};
-
-		int i = 0;
-		for (int cy = minY; cy < maxY; cy += y_slice_height)
+		ContainerCorners cc_out = findStableCorners(voxel_hole);
+		if (cc_out.found)
 		{
-			pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
-			auto val = pc_passThrough(init_hole_filtered, cy, cy + y_slice_height, "y", slice_);
-			//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_hole_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
-			if (val)
+			pcl::PointCloud<pcl::PointXYZ>::Ptr hole_left(new pcl::PointCloud<pcl::PointXYZ>);
+			hole_left->points.push_back(cc_out.lower_left);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_hole_pos_left.pcd", *hole_left);
+
+			pcl::PointCloud<pcl::PointXYZ>::Ptr hole_right(new pcl::PointCloud<pcl::PointXYZ>);
+			hole_right->points.push_back(cc_out.lower_right);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_hole_pos_right.pcd", *hole_right);
+
+			if (!target_on_right)
 			{
-				//Get most points MinX and most points MinZ Slices
-
-				pcl::PointCloud<pcl::PointXYZ>::Ptr mpz_slice(new pcl::PointCloud<pcl::PointXYZ>);
-				pcl::PointCloud<pcl::PointXYZ>::Ptr mpx_slice(new pcl::PointCloud<pcl::PointXYZ>);
-
-				int slice_width = 20;
-
-				int minZ, maxZ, minX, maxX;
-				get_max_min_x(slice_, ref(maxX), ref(minX));
-				get_max_min_z(slice_, ref(maxZ), ref(minZ));
-
-				for (int cx = minX; cx < maxX; cx += slice_width)
-				{
-					pcl::PointCloud<pcl::PointXYZ>::Ptr sliceX_(new pcl::PointCloud<pcl::PointXYZ>);
-					auto valX = pc_passThrough(slice_, cx, cx + slice_width, "x", sliceX_);
-					if (sliceX_->points.size() > mpx_slice->points.size())
-					{
-						pcl::copyPointCloud(*sliceX_, *mpx_slice);
-					}
-				}
-
-				for (int cz = minZ; cz < maxZ; cz += slice_width)
-				{
-					pcl::PointCloud<pcl::PointXYZ>::Ptr sliceZ_(new pcl::PointCloud<pcl::PointXYZ>);
-					auto valZ = pc_passThrough(slice_, cz, cz + slice_width, "z", sliceZ_);
-					if (sliceZ_->points.size() > mpz_slice->points.size())
-					{
-						pcl::copyPointCloud(*sliceZ_, *mpz_slice);
-					}
-				}
-
-				//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_hole_i_" + std::to_string(i) + "_mpx_" + std::to_string(mpx_slice->points.size()) + ".ply", *mpx_slice);
-				//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_hole_i_" + std::to_string(i) + "_mpz_" + std::to_string(mpz_slice->points.size()) + ".ply", *mpz_slice);
-
-				//from minX slice, get minZ.
-				int mpx_minZ = -10000, mpx_maxZ = -10000;
-				if (mpx_slice->points.size() > 0) get_max_min_z(mpx_slice, ref(mpx_maxZ), ref(mpx_minZ));
-
-				//from minZ slice, get minX.
-				int mpz_minX = -10000, mpz_maxX = -10000;
-				if (mpz_slice->points.size() > 0) get_max_min_x(mpz_slice, ref(mpz_maxX), ref(mpz_minX));
-
-				//then get closest "actual" point to X,Z values.
-				if (!target_on_right)
-				{
-					if (mpx_minZ != -10000 && mpz_maxX != -10000)
-					{
-						pcl::PointXYZ refPoint(mpz_maxX, 0, mpx_minZ);
-
-						//Get Closest Point.
-						auto targetPt = get_closest_xz(init_hole_filtered, refPoint);
-						targetPt.y = cy;
-
-						pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
-						tPt->points.push_back(targetPt);
-						//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_hole_targetPt_i_" + std::to_string(i) + ".ply", *tPt);
-
-						target_points.push_back(targetPt);
-					}
-				}
-				else
-				{
-					if (mpx_minZ != -10000 && mpz_minX != -10000)
-					{
-						pcl::PointXYZ refPoint(mpz_minX, 0, mpx_minZ);
-
-						//Get Closest Point.
-						auto targetPt = get_closest_xz(init_hole_filtered, refPoint);
-						targetPt.y = cy;
-
-						pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
-						tPt->points.push_back(targetPt);
-						//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_hole_targetPt_i_" + std::to_string(i) + ".ply", *tPt);
-
-						target_points.push_back(targetPt);
-					}
-				}
-
-
+				hole_position = cc_out.lower_left;
 			}
-			i++;
+			else
+			{
+				hole_position = cc_out.lower_right;
+			}
 		}
 
-		//based on target points.
-		//average x and z while get min y.
-		float avg_x = 0.0f, avg_z = 0.0f;
-		for (auto& it : target_points)
-		{
-			if (it.y < hole_position.y) hole_position.y = it.y;
-			avg_x += it.x;
-			avg_z += it.z;
-		}
-		avg_x = avg_x / target_points.size();
-		avg_z = avg_z / target_points.size();
+		return hole_position;
 
-		hole_position.x = avg_x;
-		hole_position.z = avg_z;
 	}
-
 	catch (std::exception& ex)
 	{
 		logMessage("[PCA_HOLE] " + std::string(ex.what()));
@@ -3368,6 +3387,8 @@ pcl::PointXYZ pc_hole_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 	return hole_position;
 }
 
+
+
 //PointCloud :: Cone Detection (XT)?
 pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& pcInput, bool target_on_right, std::string save_path)
 {
@@ -3381,7 +3402,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filter_z(new pcl::PointCloud<pcl::PointXYZ>);
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filtered(new pcl::PointCloud<pcl::PointXYZ>);
 		local_min_z = get_valid_min_z(pcInput);
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pre_init_cone_" + std::to_string(local_min_z) + ".ply", *pcInput);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pre_init_cone_" + std::to_string(local_min_z) + ".pcd", *pcInput);
 		if (!target_on_right)
 		{
 			auto val = pc_passThrough(pcInput, local_min_z - 100, local_min_z + 300, "z", init_cone_filter_z);
@@ -3397,7 +3418,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 			val = pc_passThrough(init_cone_filter_z, local_min_x - 100, local_min_x + 300, "x", init_cone_filtered);
 
 		}
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_init_cone_filtered.ply", *init_cone_filtered);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_init_cone_filtered.pcd", *init_cone_filtered);
 
 		get_max_min_x(init_cone_filtered, ref(local_max_x), ref(local_min_x));
 		get_max_min_z(init_cone_filtered, ref(local_max_Z), ref(local_min_z));
@@ -3423,7 +3444,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 		{
 			pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 			auto val = pc_passThrough(init_cone_filtered, cy - y_slice_height, cy, "y", slice_);
-			//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+			//if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 			if (val)
 			{
 				if (slice_->points.size() > mpy_slice->points.size())
@@ -3443,7 +3464,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 			pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 			auto val = pc_passThrough(init_cone_filtered, slice_min_y, slice_max_y, "y", slice_);
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_extended_slice_y_pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_extended_slice_y_pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 			if (slice_->points.size() > mpy_slice->points.size())
 			{
 				pcl::copyPointCloud(*slice_, *mpy_slice);
@@ -3480,8 +3501,8 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 				}
 			}
 
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_mpx_" + std::to_string(mpx_slice->points.size()) + ".ply", *mpx_slice);
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_mpz_" + std::to_string(mpz_slice->points.size()) + ".ply", *mpz_slice);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_mpx_" + std::to_string(mpx_slice->points.size()) + ".pcd", *mpx_slice);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_mpz_" + std::to_string(mpz_slice->points.size()) + ".pcd", *mpz_slice);
 
 			//from minX slice, get minZ.
 			int mpx_minX = -10000, mpx_maxX = -10000;
@@ -3512,7 +3533,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_targetPt.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_targetPt.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -3526,7 +3547,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_targetPt_mpx.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_targetPt_mpx.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -3540,7 +3561,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_targetPt_mpz.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_targetPt_mpz.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -3556,7 +3577,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_targetPt.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_targetPt.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -3570,7 +3591,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_targetPt_mpx.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_targetPt_mpx.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -3584,7 +3605,7 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_targetPt_mpz.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_targetPt_mpz.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -3605,6 +3626,8 @@ pcl::PointXYZ pc_cone_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 	return cone_position;
 }
 
+
+
 //IGH
 pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& pcInput, bool target_on_right, std::string save_path)
 {
@@ -3618,7 +3641,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filter_z(new pcl::PointCloud<pcl::PointXYZ>);
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filtered(new pcl::PointCloud<pcl::PointXYZ>);
 		local_min_z = get_valid_min_z(pcInput);
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pre_init_igh_" + std::to_string(local_min_z) + ".ply", *pcInput);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pre_init_igh_" + std::to_string(local_min_z) + ".pcd", *pcInput);
 		if (!target_on_right)
 		{
 			auto val = pc_passThrough(pcInput, local_min_z - 100, local_min_z + 400, "z", init_cone_filter_z);
@@ -3634,7 +3657,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 			val = pc_passThrough(init_cone_filter_z, local_min_x - 100, local_min_x + 400, "x", init_cone_filtered);
 
 		}
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_init_igh_filtered.ply", *init_cone_filtered);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_init_igh_filtered.pcd", *init_cone_filtered);
 
 		get_max_min_x(init_cone_filtered, ref(local_max_x), ref(local_min_x));
 		get_max_min_z(init_cone_filtered, ref(local_max_Z), ref(local_min_z));
@@ -3651,7 +3674,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 		{
 			pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 			auto val = pc_passThrough(init_cone_filtered, cz, cz + z_slice_depth, "z", slice_);
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_slice_z_i_" + std::to_string(z) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_slice_z_i_" + std::to_string(z) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 			if (val)
 			{
 				if (slice_->points.size() > mostPoints_z_slice->points.size())
@@ -3698,7 +3721,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 			{
 				pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 				auto val = pc_passThrough(init_cone_filtered, cx - x_slice_depth, cx, "x", slice_);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 				if (val)
 				{
 					if (slice_->points.size() > mostPoints_x_slice->points.size())
@@ -3724,7 +3747,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 			{
 				pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 				auto val = pc_passThrough(init_cone_filtered, cx, cx + x_slice_depth, "x", slice_);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 				if (val)
 				{
 					if (slice_->points.size() > mostPoints_x_slice->points.size())
@@ -3762,7 +3785,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_targetPt_xz.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_targetPt_xz.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -3772,7 +3795,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_targetPt_z.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_targetPt_z.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -3782,7 +3805,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_targetPt_x.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_targetPt_x.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -3795,7 +3818,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_targetPt_xz.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_targetPt_xz.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -3805,7 +3828,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_targetPt_z.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_targetPt_z.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -3815,7 +3838,7 @@ pcl::PointXYZ pc_IGH_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& 
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_targetPt_x.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_targetPt_x.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -3846,7 +3869,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filter_z(new pcl::PointCloud<pcl::PointXYZ>);
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filtered(new pcl::PointCloud<pcl::PointXYZ>);
 		local_min_z = get_valid_min_z(pcInput);
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pre_init_ighs_" + std::to_string(local_min_z) + ".ply", *pcInput);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pre_init_ighs_" + std::to_string(local_min_z) + ".pcd", *pcInput);
 		if (!target_on_right)
 		{
 			auto val = pc_passThrough(pcInput, local_min_z - 100, local_min_z + 300, "z", init_cone_filter_z);
@@ -3862,7 +3885,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 			val = pc_passThrough(init_cone_filter_z, local_min_x - 100, local_min_x + 300, "x", init_cone_filtered);
 
 		}
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_init_ighs_filtered.ply", *init_cone_filtered);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_init_ighs_filtered.pcd", *init_cone_filtered);
 
 		get_max_min_x(init_cone_filtered, ref(local_max_x), ref(local_min_x));
 		get_max_min_z(init_cone_filtered, ref(local_max_Z), ref(local_min_z));
@@ -3879,7 +3902,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 		{
 			pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 			auto val = pc_passThrough(init_cone_filtered, cz, cz + z_slice_depth, "z", slice_);
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_slice_z_i_" + std::to_string(z) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_slice_z_i_" + std::to_string(z) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 			if (val)
 			{
 				if (slice_->points.size() > mostPoints_z_slice->points.size())
@@ -3926,7 +3949,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 			{
 				pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 				auto val = pc_passThrough(init_cone_filtered, cx - x_slice_depth, cx, "x", slice_);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 				if (val)
 				{
 					if (slice_->points.size() > mostPoints_x_slice->points.size())
@@ -3952,7 +3975,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 			{
 				pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 				auto val = pc_passThrough(init_cone_filtered, cx, cx + x_slice_depth, "x", slice_);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 				if (val)
 				{
 					if (slice_->points.size() > mostPoints_x_slice->points.size())
@@ -3990,7 +4013,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_targetPt_xz.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_targetPt_xz.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4000,7 +4023,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_targetPt_z.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_targetPt_z.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4010,7 +4033,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_targetPt_x.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_targetPt_x.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4023,7 +4046,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_targetPt_xz.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_targetPt_xz.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4033,7 +4056,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_targetPt_z.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_targetPt_z.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4043,7 +4066,7 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_targetPt_x.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_targetPt_x.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4063,6 +4086,8 @@ pcl::PointXYZ pc_IGHS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 	return cone_position;
 }
 
+
+
 //PointCloud :: Landed Detection
 pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr& pcInput, bool target_on_right, std::string save_path)
 {
@@ -4075,7 +4100,7 @@ pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Pt
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filter_z(new pcl::PointCloud<pcl::PointXYZ>);
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filtered(new pcl::PointCloud<pcl::PointXYZ>);
 		local_min_z = get_valid_min_z(pcInput);
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pre_init_land_" + std::to_string(local_min_z) + ".ply", *pcInput);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pre_init_land_" + std::to_string(local_min_z) + ".pcd", *pcInput);
 		if (!target_on_right)
 		{
 			auto val = pc_passThrough(pcInput, local_min_z - 100, local_min_z + 300, "z", init_cone_filter_z);
@@ -4093,7 +4118,7 @@ pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Pt
 			val = pc_passThrough(init_cone_filter_z, local_min_x - 100, local_min_x + 300, "x", init_cone_filtered);
 
 		}
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_init_land_filtered.ply", *init_cone_filtered);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_init_land_filtered.pcd", *init_cone_filtered);
 		//Get mpx, mpz slices
 		int slice_width = 20;
 		pcl::PointCloud<pcl::PointXYZ>::Ptr mpz_slice(new pcl::PointCloud<pcl::PointXYZ>);
@@ -4124,8 +4149,8 @@ pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Pt
 			}
 		}
 
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_landed_mpx_" + std::to_string(mpx_slice->points.size()) + ".ply", *mpx_slice);
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_landed_mpz_" + std::to_string(mpz_slice->points.size()) + ".ply", *mpz_slice);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_landed_mpx_" + std::to_string(mpx_slice->points.size()) + ".pcd", *mpx_slice);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_landed_mpz_" + std::to_string(mpz_slice->points.size()) + ".pcd", *mpz_slice);
 
 		//from minX slice, get minZ.
 		int mpx_minX = -10000, mpx_maxX = -10000;
@@ -4157,7 +4182,7 @@ pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Pt
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(targetPt);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_landed_targetPt.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_landed_targetPt.pcd", *tPt);
 
 				cone_position = targetPt;
 			}
@@ -4172,7 +4197,7 @@ pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Pt
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(targetPt);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_landed_targetPt_mpx.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_landed_targetPt_mpx.pcd", *tPt);
 
 				cone_position = targetPt;
 			}
@@ -4187,7 +4212,7 @@ pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Pt
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(targetPt);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_landed_targetPt_mpz.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_landed_targetPt_mpz.pcd", *tPt);
 
 				cone_position = targetPt;
 			}
@@ -4204,7 +4229,7 @@ pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Pt
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(targetPt);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_landed_targetPt.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_landed_targetPt.pcd", *tPt);
 
 				cone_position = targetPt;
 			}
@@ -4219,7 +4244,7 @@ pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Pt
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(targetPt);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_landed_targetPt_mpx.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_landed_targetPt_mpx.pcd", *tPt);
 
 				cone_position = targetPt;
 			}
@@ -4234,7 +4259,7 @@ pcl::PointXYZ pc_landed_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Pt
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(targetPt);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_landed_targetPt_mpz.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_landed_targetPt_mpz.pcd", *tPt);
 
 				cone_position = targetPt;
 			}
@@ -4266,7 +4291,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filter_z(new pcl::PointCloud<pcl::PointXYZ>);
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filtered(new pcl::PointCloud<pcl::PointXYZ>);
 		local_min_z = get_valid_min_z(pcInput);
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pre_init_CSTS_" + std::to_string(local_min_z) + ".ply", *pcInput);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pre_init_CSTS_" + std::to_string(local_min_z) + ".pcd", *pcInput);
 		if (!target_on_right)
 		{
 			auto val = pc_passThrough(pcInput, local_min_z - 100, local_min_z + 300, "z", init_cone_filter_z);
@@ -4282,7 +4307,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 			val = pc_passThrough(init_cone_filter_z, local_min_x - 100, local_min_x + 300, "x", init_cone_filtered);
 
 		}
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_init_CSTS_filtered.ply", *init_cone_filtered);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_init_CSTS_filtered.pcd", *init_cone_filtered);
 
 		get_max_min_x(init_cone_filtered, ref(local_max_x), ref(local_min_x));
 		get_max_min_z(init_cone_filtered, ref(local_max_Z), ref(local_min_z));
@@ -4299,7 +4324,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 		{
 			pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 			auto val = pc_passThrough(init_cone_filtered, cz, cz + z_slice_depth, "z", slice_);
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_CSTS_slice_z_i_" + std::to_string(z) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_CSTS_slice_z_i_" + std::to_string(z) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 			if (val)
 			{
 				if (slice_->points.size() > mostPoints_z_slice->points.size())
@@ -4346,7 +4371,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 			{
 				pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 				auto val = pc_passThrough(init_cone_filtered, cx - x_slice_depth, cx, "x", slice_);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_CSTS_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_CSTS_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 				if (val)
 				{
 					if (slice_->points.size() > mostPoints_x_slice->points.size())
@@ -4372,7 +4397,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 			{
 				pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 				auto val = pc_passThrough(init_cone_filtered, cx, cx + x_slice_depth, "x", slice_);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_CSTS_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_CSTS_slice_x_i_" + std::to_string(x) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 				if (val)
 				{
 					if (slice_->points.size() > mostPoints_x_slice->points.size())
@@ -4410,7 +4435,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_CSTS_targetPt_xz.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_CSTS_targetPt_xz.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4420,7 +4445,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_CSTS_targetPt_z.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_CSTS_targetPt_z.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4430,7 +4455,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_CSTS_targetPt_x.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_CSTS_targetPt_x.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4443,7 +4468,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_CSTS_targetPt_xz.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_CSTS_targetPt_xz.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4453,7 +4478,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_CSTS_targetPt_z.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_CSTS_targetPt_z.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4463,7 +4488,7 @@ pcl::PointXYZ pc_CSTS_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr&
 
 				pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 				tPt->points.push_back(refPoint);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_CSTS_targetPt_x.ply", *tPt);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_CSTS_targetPt_x.pcd", *tPt);
 
 				cone_position = refPoint;
 			}
@@ -4496,7 +4521,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 		pcl::PointCloud<pcl::PointXYZ>::Ptr init_cone_filtered(new pcl::PointCloud<pcl::PointXYZ>);
 		local_min_z = get_valid_min_z(pcInput);
 		local_min_z = get_valid_min_z(pcInput);
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pre_init_guide_" + std::to_string(local_min_z) + ".ply", *pcInput);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pre_init_guide_" + std::to_string(local_min_z) + ".pcd", *pcInput);
 		if (!target_on_right)
 		{
 			auto val = pc_passThrough(pcInput, local_min_z - 100, local_min_z + 300, "z", init_cone_filter_z);
@@ -4512,7 +4537,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 			val = pc_passThrough(init_cone_filter_z, local_min_x - 100, local_min_x + 300, "x", init_cone_filtered);
 
 		}
-		if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_init_guide_filtered.ply", *init_cone_filtered);
+		if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_init_guide_filtered.pcd", *init_cone_filtered);
 
 
 		get_max_min_x(init_cone_filtered, ref(local_max_x), ref(local_min_x));
@@ -4539,7 +4564,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 		{
 			pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 			auto val = pc_passThrough(init_cone_filtered, cy - y_slice_height, cy, "y", slice_);
-			//if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+			//if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_slice_y_i_" + std::to_string(i) + "pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 			if (val)
 			{
 				if (slice_->points.size() > mpy_slice->points.size())
@@ -4559,7 +4584,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 
 			pcl::PointCloud<pcl::PointXYZ>::Ptr slice_(new pcl::PointCloud<pcl::PointXYZ>);
 			auto val = pc_passThrough(init_cone_filtered, slice_min_y, slice_max_y, "y", slice_);
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_extended_slice_y_pc_" + std::to_string(slice_->points.size()) + ".ply", *slice_);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_extended_slice_y_pc_" + std::to_string(slice_->points.size()) + ".pcd", *slice_);
 			if (slice_->points.size() > mpy_slice->points.size())
 			{
 				pcl::copyPointCloud(*slice_, *mpy_slice);
@@ -4596,8 +4621,8 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 				}
 			}
 
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_mpx_" + std::to_string(mpx_slice->points.size()) + ".ply", *mpx_slice);
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_mpz_" + std::to_string(mpz_slice->points.size()) + ".ply", *mpz_slice);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_mpx_" + std::to_string(mpx_slice->points.size()) + ".pcd", *mpx_slice);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_mpz_" + std::to_string(mpz_slice->points.size()) + ".pcd", *mpz_slice);
 
 			//from minX slice, get minZ.
 			int mpx_minX = -10000, mpx_maxX = -10000;
@@ -4628,7 +4653,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_targetPt.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_targetPt.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -4642,7 +4667,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_targetPt_mpx.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_targetPt_mpx.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -4656,7 +4681,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_targetPt_mpz.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_targetPt_mpz.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -4672,7 +4697,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_targetPt.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_targetPt.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -4686,7 +4711,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_targetPt_mpx.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_targetPt_mpx.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -4700,7 +4725,7 @@ pcl::PointXYZ pc_guide_detection_naive(const pcl::PointCloud<pcl::PointXYZ>::Ptr
 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr tPt(new pcl::PointCloud<pcl::PointXYZ>);
 					tPt->points.push_back(targetPt);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_targetPt_mpz.ply", *tPt);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_targetPt_mpz.pcd", *tPt);
 
 					cone_position = targetPt;
 				}
@@ -4789,7 +4814,7 @@ cv::Mat drawOnImage(cv::Mat input, std::vector<Detection> det_results)
 		else
 		{
 			//black.
-			clr = cv::Scalar(0, 0, 0);
+			clr = cv::Scalar(0, 255, 255);
 		}
 		cv::rectangle(result_image, cv::Rect(box.x, box.y, box.w, box.h), clr);
 
@@ -4824,8 +4849,8 @@ bool save_to_drive(bool isJobLog, cv::Mat oImage, cv::Mat resImage, pcl::PointCl
 			if (!oImage.empty()) cv::imwrite(SaveOImageDir + "/" + timeNow + "_" + msg + "_TMini_" + pos + "_oImage.jpg", oImage);
 			if (!resImage.empty()) cv::imwrite(SaveResImageDir + "/" + timeNow + "_" + msg + "_TMini_" + pos + "_resImage.jpg", resImage);
 
-			std::string plyFilePath = SaveDepthDir + "/" + timeNow + "_" + msg + "_TMini_" + pos + "_Depth.ply";
-			if (pointCloud.points.size() > 0) pcl::io::savePLYFileBinary(plyFilePath.c_str(), pointCloud);
+			std::string plyFilePath = SaveDepthDir + "/" + timeNow + "_" + msg + "_TMini_" + pos + "_Depth.pcd";
+			if (pointCloud.points.size() > 0) pcl::io::savePCDFileBinaryCompressed(plyFilePath.c_str(), pointCloud);
 		}
 		else
 		{
@@ -4839,8 +4864,10 @@ bool save_to_drive(bool isJobLog, cv::Mat oImage, cv::Mat resImage, pcl::PointCl
 			if (!oImage.empty()) cv::imwrite(SaveImageDir + "/" + timeNow + "_TMini_" + pos + "_Image.jpg", oImage);
 			//-----------------------------------------------
 			// Write point cloud to PLY
-			std::string plyFilePath = SaveDepthDir + "/" + timeNow + "_TMini_" + pos + "_Depth.ply";
-			if (pointCloud.points.size() > 0) pcl::io::savePLYFileBinary(plyFilePath.c_str(), pointCloud);
+
+			std::string plyFilePath = SaveDepthDir + "/" + timeNow + "_TMini_" + pos + "_Depth.pcd";
+			if (pointCloud.points.size() > 0) pcl::io::savePCDFileBinaryCompressed(plyFilePath.c_str(), pointCloud);
+
 			//std::printf("Writing frame to %s\n", plyFilePath);
 			//PointCloudPlyWriter::WriteFormatPLY(plyFilePath.c_str(), pointCloud, intensityMap, true);
 			//std::printf("Finished writing frame to %s\n", plyFilePath);
@@ -4855,7 +4882,8 @@ bool save_to_drive(bool isJobLog, cv::Mat oImage, cv::Mat resImage, pcl::PointCl
 	}
 }
 
-void data_save_thread()
+/*
+void data_save_thread_deprecated()
 {
 	logMessage("Data Logging Thread Activated");
 	try
@@ -4921,7 +4949,68 @@ void data_save_thread()
 	catch (...)
 	{
 		logMessage("[Data-Save-Thread] Unknown Exception!");
-	}	
+	}
+}
+*/
+
+void data_save_thread()
+{
+	logMessage("Data Logging Thread Activated");
+
+	SaveTask task;
+	while (logging_running.load())
+	{
+		// Blocks when empty; wakes on push(); exits cleanly on tsq.stop()
+		if (!tsq.pop(task)) break;
+
+		try
+		{
+			// cloud is a pointer; dereference only when calling save
+			if (!task.cloud) {
+				logMessage("[Data-Save-Thread] Null cloud pointer, skipping.");
+				continue;
+			}
+
+			bool ok = save_to_drive(
+				task.isJobLog,
+				task.oImage,
+				task.resImage,
+				*task.cloud,
+				task.msg,
+				task.frameTime
+			);
+
+			if (!ok)
+				logMessage("[Data-Save-Thread] Failed to save data to drive!");
+			// Consider rate-limiting success logs if high FPS
+			// else logMessage("[Data-Save-Thread] Saved: " + task.msg);
+		}
+		catch (const std::exception& ex)
+		{
+			logMessage(std::string("[Data-Save-Thread] ") + ex.what());
+		}
+		catch (...)
+		{
+			logMessage("[Data-Save-Thread] Unknown Exception!");
+		}
+
+		// Optional: batch-drain a few queued items to reduce lock wakeups
+		for (int i = 0; i < 5 && logging_running.load(); ++i) {
+			SaveTask t2;
+			if (!tsq.try_pop(t2)) break;
+
+			try {
+				if (!t2.cloud) continue;
+				bool ok = save_to_drive(t2.isJobLog, t2.oImage, t2.resImage, *t2.cloud, t2.msg, t2.frameTime);
+				if (!ok) logMessage("[Data-Save-Thread] Failed to save data to drive!");
+			}
+			catch (...) {
+				logMessage("[Data-Save-Thread] Exception while batch saving.");
+			}
+		}
+	}
+
+	logMessage("Data Logging Thread Deactivated");
 }
 
 auto tmini_setup() -> bool
@@ -5185,6 +5274,16 @@ auto tmini_data_stream() -> void
 
 								if (enable_stream)
 								{
+									/*
+									if (ENABLE_PRESET_VISUAL_ON_STREAM)
+									{
+										auto presetBox = current_job_info.presetBox;
+										auto line = std::string(std::to_string(presetBox.x) + "," + std::to_string(presetBox.y) + "," + std::to_string(presetBox.w) + "," + std::to_string(presetBox.h));
+
+										cv::putText(grayToClr, line, cv::Point(10, 10), cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 255), 1);
+										drawDottedRect(grayToClr, cv::Rect(presetBox.x, presetBox.y, presetBox.w, presetBox.h), cv::Scalar(0, 0, 255), 1, 10);
+									}
+									*/
 									cv::imshow(CURRENT_SENSOR_POSITION + " T Mini", grayToClr);
 									cv::waitKey(1);
 								}
@@ -5664,13 +5763,29 @@ bool target_selections_va(bool isFrontSensor, std::string chassisType, std::stri
 
 				if (isFrontSensor)
 				{
-					//Get Most Right. (max x)
-					target_hole = detected_holes[detected_holes.size() - 1];
+					if (jobPos == "small" || chs_size == 45 && sprd_size == 40)
+					{
+						//Get Most Right. (max x)
+						target_hole = detected_holes[detected_holes.size() - 1];
+					}
+					else
+					{
+						//Get Most Left. (min x)
+						target_hole = detected_holes[0];
+					}
 				}
 				else
 				{
-					//Get Most Left. (min x)
-					target_hole = detected_holes[0];
+					if (jobPos == "big")
+					{
+						//Get Most Left. (min x)
+						target_hole = detected_holes[0];
+					}
+					else
+					{
+						//Get Most Right. (max x)
+						target_hole = detected_holes[detected_holes.size() - 1];
+					}
 				}
 			}
 			
@@ -5682,23 +5797,39 @@ bool target_selections_va(bool isFrontSensor, std::string chassisType, std::stri
 				detected_cones.insert(detected_cones.end(), det_sorted_objects[1].begin(), det_sorted_objects[1].end());  // Insert first vector
 				std::copy(det_sorted_objects[2].begin(), det_sorted_objects[2].end(), std::back_inserter(detected_cones));  // Copy second vector
 
-				std::sort(detected_cones.begin(), detected_cones.end(), [](const bbx& a, const bbx& b) {
-					return a.center_x < b.center_x;  // Comparison based on the 'center_x' field
-					});
-
-				if (isFrontSensor)
+				if (detected_cones.size() > 0)
 				{
-					//Get Most Right. (max x)
-					if (detected_cones.size() > 0)
-						target_cone = detected_cones[detected_cones.size() - 1];
-				}
-				else
-				{
-					//Get Most Left. (min x)
-					if (detected_cones.size() > 0)
-						target_cone = detected_cones[0];
-				}
+					std::sort(detected_cones.begin(), detected_cones.end(), [](const bbx& a, const bbx& b) {
+						return a.center_x < b.center_x;  // Comparison based on the 'center_x' field
+						});
 
+					if (isFrontSensor)
+					{
+						if (jobPos == "small" || (chs_size == 45 && sprd_size == 40))
+						{
+							//Get Most Right. (max x)
+							if (detected_cones.size() > 1) target_cone = detected_cones[detected_cones.size() - 1];
+						}
+						else
+						{
+							//Get Most Left. (min x)
+							target_cone = detected_cones[0];
+						}
+					}
+					else
+					{
+						if (jobPos == "big")
+						{
+							//Get Most Left. (min x)
+							if (detected_cones.size() > 1) target_cone = detected_cones[0];
+						}
+						else
+						{
+							//Get Most Right. (max x)
+							target_cone = detected_cones[detected_cones.size() - 1];
+						}
+					}
+				}
 			}
 			else if (chassisType == "IGH")
 			{
@@ -5708,21 +5839,38 @@ bool target_selections_va(bool isFrontSensor, std::string chassisType, std::stri
 				detected_cones.insert(detected_cones.end(), det_sorted_objects[3].begin(), det_sorted_objects[3].end());  // Insert first vector
 				std::copy(det_sorted_objects[4].begin(), det_sorted_objects[4].end(), std::back_inserter(detected_cones));  // Copy second vector
 
-				std::sort(detected_cones.begin(), detected_cones.end(), [](const bbx& a, const bbx& b) {
-					return a.center_x < b.center_x;  // Comparison based on the 'center_x' field
-					});
+				if (detected_cones.size() > 0)
+				{
+					std::sort(detected_cones.begin(), detected_cones.end(), [](const bbx& a, const bbx& b) {
+						return a.center_x < b.center_x;  // Comparison based on the 'center_x' field
+						});
 
-				if (isFrontSensor)
-				{
-					//Get Most Right. (max x)
-					if (detected_cones.size() > 0)
-						target_cone = detected_cones[detected_cones.size() - 1];
-				}
-				else
-				{
-					//Get Most Left. (min x)
-					if (detected_cones.size() > 0)
-						target_cone = detected_cones[0];
+					if (isFrontSensor)
+					{
+						if (jobPos == "small" || chs_size == 45 && sprd_size == 40)
+						{
+							//Get Most Right. (max x)
+							if (detected_cones.size() > 1) target_cone = detected_cones[detected_cones.size() - 1];
+						}
+						else
+						{
+							//Get Most Left. (min x)
+							target_cone = detected_cones[0];
+						}
+					}
+					else
+					{
+						if (jobPos == "big")
+						{
+							//Get Most Left. (min x)
+							if (detected_cones.size() > 1) target_cone = detected_cones[0];
+						}
+						else
+						{
+							//Get Most Right. (max x)
+							target_cone = detected_cones[detected_cones.size() - 1];
+						}
+					}
 				}
 			}
 			else if (chassisType == "CST")
@@ -5734,32 +5882,35 @@ bool target_selections_va(bool isFrontSensor, std::string chassisType, std::stri
 				detected_cones.insert(detected_cones.end(), det_sorted_objects[6].begin(), det_sorted_objects[6].end());  // Insert first vector
 				std::copy(det_sorted_objects[7].begin(), det_sorted_objects[7].end(), std::back_inserter(detected_cones));  // Copy second vector
 
-				std::sort(detected_cones.begin(), detected_cones.end(), [](const bbx& a, const bbx& b) {
-					return a.center_x < b.center_x;  // Comparison based on the 'center_x' field
-					});
-
-				if (isFrontSensor)
+				if (detected_cones.size() > 0)
 				{
-					if (det_sorted_objects[5].size() > 0)
+					std::sort(detected_cones.begin(), detected_cones.end(), [](const bbx& a, const bbx& b) {
+						return a.center_x < b.center_x;  // Comparison based on the 'center_x' field
+						});
+
+					if (isFrontSensor)
 					{
-						target_cone = det_sorted_objects[5][0];
+						if (det_sorted_objects[5].size() > 0)
+						{
+							target_cone = det_sorted_objects[5][0];
+						}
+
+						//Get Most Right. (max x)
+						if (detected_cones.size() > 0)
+							target_guide = detected_cones[detected_cones.size() - 1];
+
 					}
-
-					//Get Most Right. (max x)
-					if (detected_cones.size() > 0)
-						target_guide = detected_cones[detected_cones.size() - 1];
-
-				}
-				else
-				{
-					if (det_sorted_objects[5].size() > 0)
+					else
 					{
-						target_cone = det_sorted_objects[5][0];
-					}
+						if (det_sorted_objects[5].size() > 0)
+						{
+							target_cone = det_sorted_objects[5][0];
+						}
 
-					//Get Most Left. (min x)
-					if (detected_cones.size() > 0)
-						target_guide = detected_cones[0];
+						//Get Most Left. (min x)
+						if (detected_cones.size() > 0)
+							target_guide = detected_cones[0];
+					}
 				}
 			}
 			else
@@ -5821,7 +5972,7 @@ bool target_selections_va(bool isFrontSensor, std::string chassisType, std::stri
 					if (jobPos == "Small" || (chs_size == 45 && sprd_size == 40))
 					{
 						//Get Most Right. (max x)
-						if (detected_cones.size() > 0)
+						if (detected_cones.size() > 1)
 							target_cone = detected_cones[detected_cones.size() - 1];
 					}
 					else
@@ -5836,7 +5987,7 @@ bool target_selections_va(bool isFrontSensor, std::string chassisType, std::stri
 					if (jobPos == "Big")
 					{
 						//Get Most Left. (min x)
-						if (detected_cones.size() > 0)
+						if (detected_cones.size() > 1)
 							target_cone = detected_cones[0];
 					}
 					else
@@ -5865,7 +6016,7 @@ bool target_selections_va(bool isFrontSensor, std::string chassisType, std::stri
 					{
 						//Get Most Right. (max x)
 						//logMessage("Detected Cones Size: " + std::to_string(detected_cones.size()));
-						if (detected_cones.size() > 0)
+						if (detected_cones.size() > 1)
 							target_cone = detected_cones[detected_cones.size() - 1];
 					}
 					else
@@ -5880,7 +6031,7 @@ bool target_selections_va(bool isFrontSensor, std::string chassisType, std::stri
 					if (jobPos == "Big")
 					{
 						//Get Most Left. (min x)
-						if (detected_cones.size() > 0)
+						if (detected_cones.size() > 1)
 							target_cone = detected_cones[0];
 					}
 					else
@@ -6523,7 +6674,7 @@ bool target_pointcloud_extraction(pcl::PointCloud<pcl::PointXYZ>::Ptr pointCloud
 			std::string bPath = (save_path != std::string("")) ? save_path + "_Hole" : "";
 			//logMessage(std::to_string(target_hole.x) + " " + std::to_string(target_hole.y) + " , " + std::to_string(x_limit) + " , " + std::to_string(z_limit));
 			pcHole = map_box_to_pc_noisefiltertest(pointCloud, target_hole, 0, 0, bPath);
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pcHole.ply", *pcHole);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pcHole.pcd", *pcHole);
 		}
 		if (target_cone.prob > 0)
 		{
@@ -6531,7 +6682,7 @@ bool target_pointcloud_extraction(pcl::PointCloud<pcl::PointXYZ>::Ptr pointCloud
 			{
 				std::string bPath = (save_path != std::string("")) ? save_path + "_Cone" : "";
 				pcCone = map_box_to_pc_noisefiltertest(pointCloud, target_cone, 0, 0, bPath);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pcCone.ply", *pcCone);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pcCone.pcd", *pcCone);
 			}
 			else if (target_cone.index == 2)
 			{
@@ -6540,7 +6691,7 @@ bool target_pointcloud_extraction(pcl::PointCloud<pcl::PointXYZ>::Ptr pointCloud
 				{
 					std::string bPath = (save_path != std::string("")) ? save_path + "_PreLanded" : "";
 					auto pcPreCone = map_box_to_pc_noisefiltertest(pointCloud, target_cone, 0, 0, bPath);
-					if (save_path != std::string(""))pcl::io::savePLYFileBinary(save_path + "_pcPreLanded.ply", *pcCone);
+					if (save_path != std::string(""))pcl::io::savePCDFileBinaryCompressed(save_path + "_pcPreLanded.pcd", *pcCone);
 
 					bbx modified_landed = target_cone;
 					auto delta_y = target_hole.y + target_hole.h - target_cone.y;
@@ -6549,13 +6700,13 @@ bool target_pointcloud_extraction(pcl::PointCloud<pcl::PointXYZ>::Ptr pointCloud
 
 					std::string bPath2 = (save_path != std::string("")) ? save_path + "_Landed" : "";
 					pcCone = map_box_to_pc_noisefiltertest(pointCloud, modified_landed, 0, 0, bPath2);
-					if (save_path != std::string(""))pcl::io::savePLYFileBinary(save_path + "_pcLanded.ply", *pcCone);
+					if (save_path != std::string(""))pcl::io::savePCDFileBinaryCompressed(save_path + "_pcLanded.pcd", *pcCone);
 				}
 				else
 				{
 					std::string bPath = (save_path != std::string("")) ? save_path + "_PreLanded" : "";
 					auto pcPreCone = map_box_to_pc_noisefiltertest(pointCloud, target_cone, 0, 0, bPath);
-					if (save_path != std::string(""))pcl::io::savePLYFileBinary(save_path + "_pcPreLanded.ply", *pcCone);
+					if (save_path != std::string(""))pcl::io::savePCDFileBinaryCompressed(save_path + "_pcPreLanded.pcd", *pcCone);
 
 					//preset y down?
 					int preset_y_hole = 20;
@@ -6564,27 +6715,31 @@ bool target_pointcloud_extraction(pcl::PointCloud<pcl::PointXYZ>::Ptr pointCloud
 					modified_landed.h = target_cone.h - preset_y_hole;
 					std::string bPath2 = (save_path != std::string("")) ? save_path + "_Landed" : "";
 					pcCone = map_box_to_pc_noisefiltertest(pointCloud, modified_landed, 0, 0, bPath2);
-					if (save_path != std::string(""))pcl::io::savePLYFileBinary(save_path + "_pcLanded_preset.ply", *pcCone);
+					if (save_path != std::string(""))pcl::io::savePCDFileBinaryCompressed(save_path + "_pcLanded_preset.pcd", *pcCone);
 				}
 			}
 			else if (target_cone.index == 3 || target_cone.index == 4)
 			{
 				std::string bPath = (save_path != std::string("")) ? save_path + "_IGH" : "";
 				pcCone = map_box_to_pc_noisefiltertest(pointCloud, target_cone, 0, 0, bPath);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pcIGH.ply", *pcCone);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pcIGH.pcd", *pcCone);
 			}
 			else if (target_cone.index == 5 || target_cone.index == 6 || target_cone.index == 7)
 			{
 				std::string bPath = (save_path != std::string("")) ? save_path + "_CST" : "";
 				pcCone = map_box_to_pc_noisefiltertest(pointCloud, target_cone, 0, 0, bPath);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pcCST.ply", *pcCone);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pcCST.pcd", *pcCone);
 			}
+		}
+		else
+		{
+
 		}
 		if (target_guide.prob > 0)
 		{
 			std::string bPath = (save_path != std::string("")) ? save_path + "_Guide" : "";
 			pcGuide = map_box_to_pc_noisefiltertest(pointCloud, target_guide, 0, 0, bPath);
-			if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pcGuide.ply", *pcGuide);
+			if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pcGuide.pcd", *pcGuide);
 		}
 
 		if (jobLog) jobLogMessage("pcHole count: " + std::to_string(pcHole->points.size()));
@@ -6619,7 +6774,7 @@ bool position_detection_pca(bool isFrontSensor, bool target_on_right, std::strin
 			{
 				pcl::PointCloud<pcl::PointXYZ>::Ptr holeCloud(new pcl::PointCloud <pcl::PointXYZ>);
 				holeCloud->points.push_back(hole_pos);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_hole_pos.ply", *holeCloud);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_hole_pos.pcd", *holeCloud);
 			}
 		}
 
@@ -6635,7 +6790,7 @@ bool position_detection_pca(bool isFrontSensor, bool target_on_right, std::strin
 				{
 					pcl::PointCloud<pcl::PointXYZ>::Ptr coneCloud(new pcl::PointCloud <pcl::PointXYZ>);
 					coneCloud->points.push_back(cone_pos);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cone_pos.ply", *coneCloud);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cone_pos.pcd", *coneCloud);
 				}
 			}
 			else if (target_cone.index == 2)
@@ -6648,7 +6803,7 @@ bool position_detection_pca(bool isFrontSensor, bool target_on_right, std::strin
 				{
 					pcl::PointCloud<pcl::PointXYZ>::Ptr coneCloud(new pcl::PointCloud <pcl::PointXYZ>);
 					coneCloud->points.push_back(cone_pos);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_landed_pos.ply", *coneCloud);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_landed_pos.pcd", *coneCloud);
 				}
 			}
 			//IGH
@@ -6662,7 +6817,7 @@ bool position_detection_pca(bool isFrontSensor, bool target_on_right, std::strin
 				{
 					pcl::PointCloud<pcl::PointXYZ>::Ptr coneCloud(new pcl::PointCloud <pcl::PointXYZ>);
 					coneCloud->points.push_back(cone_pos);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_igh_pos.ply", *coneCloud);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_igh_pos.pcd", *coneCloud);
 				}
 			}
 			//IGHS
@@ -6676,7 +6831,7 @@ bool position_detection_pca(bool isFrontSensor, bool target_on_right, std::strin
 				{
 					pcl::PointCloud<pcl::PointXYZ>::Ptr coneCloud(new pcl::PointCloud <pcl::PointXYZ>);
 					coneCloud->points.push_back(cone_pos);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_ighs_pos.ply", *coneCloud);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_ighs_pos.pcd", *coneCloud);
 				}
 			}
 			//CSTF
@@ -6690,7 +6845,7 @@ bool position_detection_pca(bool isFrontSensor, bool target_on_right, std::strin
 				{
 					pcl::PointCloud<pcl::PointXYZ>::Ptr coneCloud(new pcl::PointCloud <pcl::PointXYZ>);
 					coneCloud->points.push_back(cone_pos);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cstf_pos.ply", *coneCloud);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cstf_pos.pcd", *coneCloud);
 				}
 			}
 			//CSTB
@@ -6704,7 +6859,7 @@ bool position_detection_pca(bool isFrontSensor, bool target_on_right, std::strin
 				{
 					pcl::PointCloud<pcl::PointXYZ>::Ptr coneCloud(new pcl::PointCloud <pcl::PointXYZ>);
 					coneCloud->points.push_back(cone_pos);
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_cstb_pos.ply", *coneCloud);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_cstb_pos.pcd", *coneCloud);
 				}
 			}
 		}
@@ -6720,7 +6875,7 @@ bool position_detection_pca(bool isFrontSensor, bool target_on_right, std::strin
 			{
 				pcl::PointCloud<pcl::PointXYZ>::Ptr guideCloud(new pcl::PointCloud <pcl::PointXYZ>);
 				guideCloud->points.push_back(guide_pos);
-				if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_guide_pos.ply", *guideCloud);
+				if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_guide_pos.pcd", *guideCloud);
 			}
 		}
 
@@ -6772,15 +6927,15 @@ bool CLPS_Detection_PCA_Only(pcl::PointCloud<pcl::PointXYZ>::Ptr pointcloud, boo
 			int z_max_limit = 4000;
 
 			pc_passThrough(pointcloud, x_min_limit, x_max_limit, y_min_limit, y_max_limit, z_min_limit, z_max_limit, pcPassThrough);
-			if (savePath != std::string("") && pcPassThrough->points.size() > 0) pcl::io::savePLYFileBinary(savePath + "_pcPassThrough.ply", *pcPassThrough);
+			if (savePath != std::string("") && pcPassThrough->points.size() > 0) pcl::io::savePCDFileBinaryCompressed(savePath + "_pcPassThrough.pcd", *pcPassThrough);
 
 			//step2: Noise filter
 			pc_NoiseFilter(pcPassThrough, 30, 0.7, pcNoiseFilter);
-			if (savePath != std::string("") && pcNoiseFilter->points.size() > 0) pcl::io::savePLYFileBinary(savePath + "_pcNoiseFilter.ply", *pcNoiseFilter);
+			if (savePath != std::string("") && pcNoiseFilter->points.size() > 0) pcl::io::savePCDFileBinaryCompressed(savePath + "_pcNoiseFilter.pcd", *pcNoiseFilter);
 
 			//step3: Voxel Down Filter
 			pc_VoxelDown(pcNoiseFilter, 50.0f, 50.0f, 50.0f, pcVoxel);
-			if (savePath != std::string("") && pcVoxel->points.size() > 0) pcl::io::savePLYFileBinary(savePath + "_pcVoxel.ply", *pcVoxel);
+			if (savePath != std::string("") && pcVoxel->points.size() > 0) pcl::io::savePCDFileBinaryCompressed(savePath + "_pcVoxel.pcd", *pcVoxel);
 
 			//step4: clustering
 #pragma region Clustering
@@ -6836,7 +6991,7 @@ bool CLPS_Detection_PCA_Only(pcl::PointCloud<pcl::PointXYZ>::Ptr pointcloud, boo
 				//auto cloud_extract_duration = std::chrono::duration_cast<std::chrono::milliseconds>(cloud_extract_Endtime - cloud_extract_time);
 				//leave_a_message(log_heading + "Cloud extract algorithm= " + std::to_string(cloud_extract_duration.count()) + "msec", std::chrono::system_clock::now());
 
-				if (savePath != std::string(""))pcl::io::savePLYFileBinary(savePath + "_cluster_" + std::to_string(i) + ".ply", *cloud_cluster);
+				if (savePath != std::string(""))pcl::io::savePCDFileBinaryCompressed(savePath + "_cluster_" + std::to_string(i) + ".pcd", *cloud_cluster);
 				i++;
 			}
 
@@ -6874,8 +7029,8 @@ bool CLPS_Detection_PCA_Only(pcl::PointCloud<pcl::PointXYZ>::Ptr pointcloud, boo
 					auto container_cluster = two_biggest_clusters.at(0);
 					auto chassis_cluster = two_biggest_clusters.at(1);
 
-					if (savePath != std::string(""))pcl::io::savePLYFileBinary(savePath + "_container_clust.ply", *container_cluster.pc_ptr);
-					if (savePath != std::string(""))pcl::io::savePLYFileBinary(savePath + "_chassis_clust.ply", *chassis_cluster.pc_ptr);
+					if (savePath != std::string(""))pcl::io::savePCDFileBinaryCompressed(savePath + "_container_clust.pcd", *container_cluster.pc_ptr);
+					if (savePath != std::string(""))pcl::io::savePCDFileBinaryCompressed(savePath + "_chassis_clust.pcd", *chassis_cluster.pc_ptr);
 
 					devY = static_cast<int>(container_cluster.min_y - chassis_cluster.max_y);
 					if (devY > 200)
@@ -6977,7 +7132,7 @@ bool CLPS_Detection_PCA(pcl::PointCloud<pcl::PointXYZ>::Ptr pointCloud, bool isL
 					//then extract.
 					pcl::PointCloud<pcl::PointXYZ>::Ptr pcHoleBeneath(new pcl::PointCloud<pcl::PointXYZ>);
 					pcHoleBeneath = map_box_to_pc(pointCloud, targetRegion);
-					//if (save_path != std::string(""))pcl::io::savePLYFileBinary(save_path + "_pcHoleBeneath.ply", *pcHoleBeneath);
+					//if (save_path != std::string(""))pcl::io::savePCDFileBinaryCompressed(save_path + "_pcHoleBeneath.pcd", *pcHoleBeneath);
 
 					//Do a pre filter 
 					pcl::PointCloud<pcl::PointXYZ>::Ptr pcFilterZ(new pcl::PointCloud <pcl::PointXYZ>);
@@ -6992,7 +7147,7 @@ bool CLPS_Detection_PCA(pcl::PointCloud<pcl::PointXYZ>::Ptr pointCloud, bool isL
 						pc_passThrough(pcTargetBase, hole_pos.x - 200, hole_pos.x + 200, "x", pcTargetBase);
 					}
 
-					if (save_path != std::string("")) pcl::io::savePLYFileBinary(save_path + "_pcHoleBeneath_Target_" + std::to_string(pcTargetBase->points.size()) + ".ply", *pcTargetBase);
+					if (save_path != std::string("")) pcl::io::savePCDFileBinaryCompressed(save_path + "_pcHoleBeneath_Target_" + std::to_string(pcTargetBase->points.size()) + ".pcd", *pcTargetBase);
 
 					pcUnderHole = pcTargetBase->points.size();
 
@@ -7339,7 +7494,7 @@ ProcessResults ProcessLogic(bool isFrontSensor, JobInfo jobInfo, const cv::Mat i
 
 	jobInfo.print_jobInfo();
 
-	//Rear Sensor -> Cntr (target on right), Cone (target _on right).
+	//Right Sensor is "Front" Sensor, Left Sensor is "Rear" Sensor.
 	bool target_on_right = !isFrontSensor;
 
 	cv::Mat res_image = image.clone();
@@ -7385,6 +7540,8 @@ ProcessResults ProcessLogic(bool isFrontSensor, JobInfo jobInfo, const cv::Mat i
 	bool _Out_clps_detected = false;
 	bool _Out_clps_ok_detected = false;
 
+	bool _useVAPreset = false;
+
 	if (det_count == 0)
 	{
 		logMessage("No acceptable inference results are avaialbe from VA detector.");
@@ -7392,50 +7549,63 @@ ProcessResults ProcessLogic(bool isFrontSensor, JobInfo jobInfo, const cv::Mat i
 	}
 	else
 	{
-#pragma region VA Processing
+		#pragma region VA Processing
 		_detected_chassis_type = chassis_type_selection_va(det_sorted_objects, jobLog);
 		if (_detected_chassis_type != "")
 		{
 			logMessage("Detected Chassis Type from VA: " + _detected_chassis_type);
 			if (jobLog) jobLogMessage("Detected Chassis Type from VA: " + _detected_chassis_type);
+
+			if (_detected_chassis_type == "unknown")
+			{
+				_detected_chassis_type = jobInfo.chassisType;
+				logMessage("Setting Chassis Type from Job Info: " + _detected_chassis_type);
+			}
 		}
 
 		target_selections_va(isFrontSensor, _detected_chassis_type, jobInfo.jobPos, jobInfo.chassisLen, jobInfo.jobSize, det_sorted_objects, ref(_target_hole), ref(_target_cone), ref(_target_guide), ref(_detected_hole), ref(_detected_cone), false);
 		 
-		if (_target_hole.prob > 0)
+		if (debugMode)
 		{
-			//Hole: Red.
-			cv::Scalar clr = cv::Scalar(0, 0, 255);
-			cv::rectangle(res_image, cv::Rect(_target_hole.x, _target_hole.y, _target_hole.w, _target_hole.h), clr);
-			
-			//put-text
-			std::string label = _target_hole.label + "," + std::to_string(_target_hole.prob) + "%";
-			cv::putText(res_image, label, cv::Point(_target_hole.x, _target_hole.y - 5), cv::FONT_HERSHEY_SIMPLEX, 0.5, clr, 2);
-		}
-		if (_target_cone.prob > 0)
-		{
-			//Cone: Green.
-			cv::Scalar clr = cv::Scalar(0, 255, 0);
-			cv::rectangle(res_image, cv::Rect(_target_cone.x, _target_cone.y, _target_cone.w, _target_cone.h), clr);
+			if (_target_hole.prob > 0)
+			{
+				//Hole: Red.
+				cv::Scalar clr = cv::Scalar(0, 0, 255);
+				cv::rectangle(res_image, cv::Rect(_target_hole.x, _target_hole.y, _target_hole.w, _target_hole.h), clr);
 
-			//put-text
-			std::string label = _target_cone.label + "," + std::to_string(_target_cone.prob) + "%";
-			cv::putText(res_image, label, cv::Point(_target_cone.x, _target_cone.y - 5), cv::FONT_HERSHEY_SIMPLEX, 0.5, clr, 2);
-		}
-		if (_target_guide.prob > 0)
-		{
-			//Side: Blue.
-			cv::Scalar clr = cv::Scalar(255, 0, 0);
-			cv::rectangle(res_image, cv::Rect(_target_guide.x, _target_guide.y, _target_guide.w, _target_guide.h), clr);
+				//put-text
+				std::string label = _target_hole.label + "," + std::to_string(_target_hole.prob) + "%";
+				cv::putText(res_image, label, cv::Point(_target_hole.x, _target_hole.y - 5), cv::FONT_HERSHEY_SIMPLEX, 0.5, clr, 2);
+			}
+			if (_target_cone.prob > 0)
+			{
+				//Cone: Green.
+				cv::Scalar clr = cv::Scalar(0, 255, 0);
+				cv::rectangle(res_image, cv::Rect(_target_cone.x, _target_cone.y, _target_cone.w, _target_cone.h), clr);
 
-			//put-text
-			std::string label = _target_guide.label + "," + std::to_string(_target_guide.prob) + "%";
-			cv::putText(res_image, label, cv::Point(_target_guide.x, _target_guide.y - 5), cv::FONT_HERSHEY_SIMPLEX, 0.5, clr, 2);
+				//put-text
+				std::string label = _target_cone.label + "," + std::to_string(_target_cone.prob) + "%";
+				cv::putText(res_image, label, cv::Point(_target_cone.x, _target_cone.y - 5), cv::FONT_HERSHEY_SIMPLEX, 0.5, clr, 2);
+			}
+			if (_target_guide.prob > 0)
+			{
+				//Side: Blue.
+				cv::Scalar clr = cv::Scalar(255, 0, 0);
+				cv::rectangle(res_image, cv::Rect(_target_guide.x, _target_guide.y, _target_guide.w, _target_guide.h), clr);
+
+				//put-text
+				std::string label = _target_guide.label + "," + std::to_string(_target_guide.prob) + "%";
+				cv::putText(res_image, label, cv::Point(_target_guide.x, _target_guide.y - 5), cv::FONT_HERSHEY_SIMPLEX, 0.5, clr, 2);
+			}
 		}
 
 		pre_land_chassis_position_va(jobInfo.isMountCycle, jobInfo.isOffloadCycle, _target_cone, _target_hole);
 
-		_sprd_landed_trigger = debug_landed_trigger(isFrontSensor, _detected_chassis_type, _target_hole, _target_cone, _target_guide);
+		if (debugMode)
+		{
+			_sprd_landed_trigger = debug_landed_trigger(isFrontSensor, _detected_chassis_type, _target_hole, _target_cone, _target_guide);
+		}
+		else _sprd_landed_trigger = SPRD_Landed;
 
 		deviation_output_va(isFrontSensor, _detected_chassis_type, _target_hole, _target_cone, _target_guide, ref(_cntrX), ref(_cntrY), ref(_cntrProb), ref(_coneX), ref(_coneY), ref(_coneProb), ref(_dvOutX), ref(_dvOutY), ref(_dvOutX_mm), ref(_dvOutY_mm), jobLog);
 
@@ -7451,7 +7621,7 @@ ProcessResults ProcessLogic(bool isFrontSensor, JobInfo jobInfo, const cv::Mat i
 		#pragma endregion
 
 
-#pragma endregion
+		#pragma endregion
 
 		logLines += std::to_string(_target_hole.x) + ";" + std::to_string(_target_hole.y) + ";" + std::to_string(_target_hole.w) + ";" + std::to_string(_target_hole.h) + ";" + std::to_string(_target_hole.prob) + ";";
 		logLines += std::to_string(_target_cone.index) + ";" + std::to_string(_target_cone.x) + ";" + std::to_string(_target_cone.y) + ";" + std::to_string(_target_cone.w) + ";" + std::to_string(_target_cone.h) + ";" + std::to_string(_target_cone.prob) + ";";
@@ -7490,20 +7660,23 @@ ProcessResults ProcessLogic(bool isFrontSensor, JobInfo jobInfo, const cv::Mat i
 		if (_target_cone.prob == 0)
 		{
 			_target_cone = jobInfo.presetBox;
+
+			if (debugMode) cv::rectangle(res_image, cv::Rect(_target_cone.x, _target_cone.y, _target_cone.w, _target_cone.h), cv::Scalar(180,105,255));
+
 			logMessage("Using preset VA.");
 		}
 
-#pragma region Target pointcloud extraction via VA-Based
+		#pragma region Target pointcloud extraction via VA-Based
 		target_pointcloud_extraction(pointCloud, _target_hole, _target_cone, _target_guide, _sprd_landed_trigger, ref(_pcHole), ref(_pcCone), ref(_pcGuide), savePath);
-#pragma endregion
+		#pragma endregion
 
-#pragma region PCA - Hole, Cone detection
+		#pragma region PCA - Hole, Cone detection
 		position_detection_pca(isFrontSensor, target_on_right, _detected_chassis_type, _target_hole, _target_cone, _target_guide, _pcHole, _pcCone, _pcGuide, ref(_hole_pos), ref(_cone_pos), ref(_guide_pos), savePath);
-#pragma endregion
+		#pragma endregion
 
-#pragma region dev_out_in pca -- landout/clps included.
+		#pragma region dev_out_in pca -- landout/clps included.
 		deviation_output_pca(isFrontSensor, jobInfo.isMountCycle, jobInfo.isOffloadCycle, _detected_chassis_type, _hole_pos, _cone_pos, _guide_pos, _sprd_landed_trigger, ref(_dvOut_pca_x), ref(_dvOut_pca_y), ref(_dvOut_pca_z), ref(_landout_detected_pca), ref(_clps_detected_pca), ref(_clps_ok_detected_pca));
-#pragma endregion
+		#pragma endregion
 
 		_Out_landout_detected = (_landout_detected || _landout_detected_pca);
 		_Out_clps_detected = (_clps_detected || _clps_detected_pca);
@@ -7524,7 +7697,9 @@ ProcessResults ProcessLogic(bool isFrontSensor, JobInfo jobInfo, const cv::Mat i
 
 		logLines += std::to_string(false) + ";" + std::to_string(0) + ";";
 
-		logLines += std::to_string(_Out_clps_detected) + ";" + std::to_string(_Out_clps_ok_detected);
+		logLines += std::to_string(_Out_clps_detected) + ";" + std::to_string(_Out_clps_ok_detected) + ";";
+
+		logLines += std::to_string(_useVAPreset);
 
 		if (jobInfo.isOffloadCycle)
 		{
@@ -7624,7 +7799,7 @@ void processingThread()
 					current_job_info.print_jobInfo();
 
 					//data log file.
-					auto logHeader = std::string("Filename;Hole_x;Hole_y;Hole_w;Hole_h;Hole_prob;XT_index;XT_x;XT_y;XT_w;XT_h;XT_prob;Guide_x;Guide_y;Guide_w;Guide_y;Guide_prob;devout_x;devout_y;devout_x_mm;devout_y_mm;Landed_Trigger;Landout_Detected;CLPS_Detected;CLPS_OK;Hole_pc;Cone_pc;Guide_pc;hole_x;hole_y;hole_z;cone_x;cone_y;cone_z;devout_pca_x;devout_pca_y;devout_pca_z;landout_pca;clps_pca;clpsOk_pca;pcUnderHole;LDO_VA_Count;LDO_PCA_Count;CLPS_VA_Count;CLPS_PCA_Count;CLPSOK_PCA_Count;CLPS_Y_LEVEL;CLPS_PCA_ONLY_SEP;SEP_DEV_Y");
+					auto logHeader = std::string("Filename;Hole_x;Hole_y;Hole_w;Hole_h;Hole_prob;XT_index;XT_x;XT_y;XT_w;XT_h;XT_prob;Guide_x;Guide_y;Guide_w;Guide_y;Guide_prob;devout_x;devout_y;devout_x_mm;devout_y_mm;Landed_Trigger;Landout_Detected;CLPS_Detected;CLPS_OK;Hole_pc;Cone_pc;Guide_pc;hole_x;hole_y;hole_z;cone_x;cone_y;cone_z;devout_pca_x;devout_pca_y;devout_pca_z;landout_pca;clps_pca;clpsOk_pca;pcUnderHole;LDO_VA_Count;LDO_PCA_Count;CLPS_VA_Count;CLPS_PCA_Count;CLPSOK_PCA_Count;CLPS_Y_LEVEL;CLPS_PCA_ONLY_SEP;SEP_DEV_Y;CLPS_OUT;CLPS_OK_OUT;UseVAPreset");
 
 					ofstream Simfile;
 					std::string sim_result_txt = job_result_folder_name + "/" + job_name + "_res.txt";
@@ -7642,7 +7817,7 @@ void processingThread()
 					int frame_index = 0;
 
 					//printf("Process starting.\n");
-					auto check_interval = 100;
+					auto check_interval = 200;
 					auto last_dt_checked = std::chrono::system_clock::now();
 
 					bool dataStackReady = false;
@@ -7658,7 +7833,7 @@ void processingThread()
 							{
 								dataStackReady = true;
 								frame_index++;
-								std::string log_lines = std::to_string(frame_index) + ";";
+								
 
 								last_dt_checked = get_dt;
 
@@ -7680,6 +7855,8 @@ void processingThread()
 								if (r_status && last_ts < ts)
 								{
 									last_ts = ts;
+
+									std::string log_lines = time_as_name(ts) + ";";
 
 									//Convert visionary::pointcloud to pcl::pointcloud
 									if (pcPointCloud == NULL)
@@ -7704,8 +7881,8 @@ void processingThread()
 										std::string msg2 = save_trigger_by_landed ? "LANDED" : "LANDOFF";
 										msg = msg + std::string("_") + msg2;
 
-										auto dataTup = std::tuple<cv::Mat, cv::Mat, pcl::PointCloud<pcl::PointXYZ>, bool, std::string, std::chrono::system_clock::time_point>(img, res_img, *pcPointCloud, true, msg, ts);
-										tsq.push(dataTup);
+										SaveTask dataTask(img, res_img, pcPointCloud, true, std::move(msg), ts);
+										tsq.push(std::move(dataTask));
 
 										if (save_trigger_by_landed) save_trigger_by_landed = false;
 										if (save_trigger_by_TWL_Locked) save_trigger_by_TWL_Locked = false;
@@ -7718,28 +7895,31 @@ void processingThread()
 										pcl::PointCloud<pcl::PointXYZ> savePointCloud;
 										pcl::copyPointCloud(pointCloud, savePointCloud);
 
-										auto dataTup = std::tuple<cv::Mat, cv::Mat, pcl::PointCloud<pcl::PointXYZ>, bool, std::string, std::chrono::system_clock::time_point>(saveMat, cv::Mat(), savePointCloud, false, "", last_frame_get_time);
-										tsq.push(dataTup);
+										SaveTask dataTask(img, cv::Mat(), pcPointCloud, false, std::string{}, last_frame_get_time);
+										tsq.push(std::move(dataTask));
 									}
 
-									//Process here.
-									bool isFrontSensor = (CURRENT_SENSOR_POSITION == "FRONT") ? true : false;
-									auto pre_pointCloud = makePCL_PointCloud(*pcPointCloud, DEBUG_CONVERT_PCL_RANGE);
-
-									auto pointCloud = pointCloud_tilt_transform(pre_pointCloud, TILT_ANGLE_DEG);
-									//pcl::io::savePLYFileBinary(save_path + "_base_converted.ply", *pointCloud);
-
-									current_process_results = ProcessLogic(isFrontSensor, current_job_info, img, pointCloud, std::string(""), false, false, ref(log_lines));
-
-									Simfile.open(sim_result_txt.c_str(), ios::out | ios::app);
-									if (!Simfile.is_open())
+									if (!ENABLE_IMAGE_LOGGING_ONLY)
 									{
-										logMessage("Failed to open file?");
-									}
-									if (Simfile.is_open())
-									{
-										Simfile << log_lines + "\n";
-										Simfile.close();
+										//Process here.
+										bool isFrontSensor = (CURRENT_SENSOR_POSITION == "FRONT") ? true : false;
+										auto pre_pointCloud = makePCL_PointCloud(*pcPointCloud, DEBUG_CONVERT_PCL_RANGE);
+
+										auto pointCloud = pointCloud_tilt_transform(pre_pointCloud, TILT_ANGLE_DEG);
+										//pcl::io::savePCDFileBinaryCompressed(save_path + "_base_converted.pcd", *pointCloud);
+
+										current_process_results = ProcessLogic(isFrontSensor, current_job_info, img, pointCloud, std::string(""), false, false, ref(log_lines));
+
+										Simfile.open(sim_result_txt.c_str(), ios::out | ios::app);
+										if (!Simfile.is_open())
+										{
+											logMessage("Failed to open file?");
+										}
+										if (Simfile.is_open())
+										{
+											Simfile << log_lines + "\n";
+											Simfile.close();
+										}
 									}
 								}
 								
@@ -7823,7 +8003,7 @@ void OfflineDebugBatchProcessingThread()
 
 		logMessage("Processing: " + jobDir);
 
-		//load .jpg, .ply files for processing
+		//load .jpg, .pcd files for processing
 		auto image_filePath = jobDir + "/" + std::string("Image");
 		auto depth_filePath = jobDir + "/" + std::string("Depth");
 
@@ -7832,6 +8012,7 @@ void OfflineDebugBatchProcessingThread()
 
 		auto image_files = getAllFiles(image_filePath, ".jpg");
 		auto depth_files = getAllFiles(depth_filePath, ".ply");
+		if (depth_files.size() == 0) depth_files = getAllFiles(depth_filePath, ".pcd");
 
 		createDirectory_ifexists(DEBUG_BATCH_SAVE_DIR);
 		auto save_file_path = DEBUG_BATCH_SAVE_DIR + "/" + lastDirectory;
@@ -7845,7 +8026,7 @@ void OfflineDebugBatchProcessingThread()
 
 		logMessage("Saving to " + save_file_path);
 
-		auto logHeader = std::string("Filename;Hole_x;Hole_y;Hole_w;Hole_h;Hole_prob;XT_index;XT_x;XT_y;XT_w;XT_h;XT_prob;Guide_x;Guide_y;Guide_w;Guide_y;Guide_prob;devout_x;devout_y;devout_x_mm;devout_y_mm;Landed_Trigger;Landout_Detected;CLPS_Detected;CLPS_OK;Hole_pc;Cone_pc;Guide_pc;hole_x;hole_y;hole_z;cone_x;cone_y;cone_z;devout_pca_x;devout_pca_y;devout_pca_z;landout_pca;clps_pca;clpsOk_pca;pcUnderHole;LDO_VA_Count;LDO_PCA_Count;CLPS_VA_Count;CLPS_PCA_Count;CLPSOK_PCA_Count;CLPS_Y_LEVEL;CLPS_PCA_ONLY_SEP;SEP_DEV_Y;CLPS_OUT;CLPS_OK_OUT");
+		auto logHeader = std::string("Filename;Hole_x;Hole_y;Hole_w;Hole_h;Hole_prob;XT_index;XT_x;XT_y;XT_w;XT_h;XT_prob;Guide_x;Guide_y;Guide_w;Guide_y;Guide_prob;devout_x;devout_y;devout_x_mm;devout_y_mm;Landed_Trigger;Landout_Detected;CLPS_Detected;CLPS_OK;Hole_pc;Cone_pc;Guide_pc;hole_x;hole_y;hole_z;cone_x;cone_y;cone_z;devout_pca_x;devout_pca_y;devout_pca_z;landout_pca;clps_pca;clpsOk_pca;pcUnderHole;LDO_VA_Count;LDO_PCA_Count;CLPS_VA_Count;CLPS_PCA_Count;CLPSOK_PCA_Count;CLPS_Y_LEVEL;CLPS_PCA_ONLY_SEP;SEP_DEV_Y;CLPS_OUT;CLPS_OK_OUT;UseVAPreset");
 
 		ofstream Simfile;
 		std::string sim_result_txt = save_file_path + "/" + lastDirectory + "_res.txt";
@@ -7993,16 +8174,30 @@ void OfflineDebugBatchProcessingThread()
 			}
 
 			//load ply
+			bool loadPLY_fail = false;
 			pcl::PointCloud<pcl::PointXYZ>::Ptr pcData = std::make_shared<pcl::PointCloud <pcl::PointXYZ>>();
 			if (pcl::io::loadPLYFile<pcl::PointXYZ>(depth_files.at(i), *pcData) == -1)
 			{
 				std::cout << std::string("Couldn't read file by PLY ") << std::endl;
+				loadPLY_fail = true;
 				//return false;
 			}
+
+			//load pcd
+			if (loadPLY_fail)
+			{
+				pcl::PointCloud<pcl::PointXYZ>::Ptr pcData = std::make_shared<pcl::PointCloud <pcl::PointXYZ>>();
+				if (pcl::io::loadPCDFile<pcl::PointXYZ>(depth_files.at(i), *pcData) == -1)
+				{
+					std::cout << std::string("Couldn't read file by PCD ") << std::endl;
+					//return false;
+				}
+			}
+
 			auto pre_pointCloud = makePCL_PointCloud(*pcData, DEBUG_CONVERT_PCL_RANGE);
 
 			auto pointCloud = pointCloud_tilt_transform(pre_pointCloud, TILT_ANGLE_DEG);
-			pcl::io::savePLYFileBinary(save_path + "_base_converted.ply", *pointCloud);
+			pcl::io::savePCDFileBinaryCompressed(save_path + "_base_converted.pcd", *pointCloud);
 			
 			ProcessResults procRes = ProcessLogic(isFrontSensor, currentJobInfo, image, pointCloud, save_path, false, true, ref(log_lines));
 			
@@ -8368,7 +8563,7 @@ int main(int argc, char* argv[])
 		DEBUG_PLY_PATH = DEBUG_SAMPLE_JOB + "/Depth";
 
 		DEBUG_IMG_FILES = getAllFiles(DEBUG_IMG_PATH, ".jpg");
-		DEBUG_PLY_FILES = getAllFiles(DEBUG_PLY_PATH, ".ply");
+		DEBUG_PLY_FILES = getAllFiles(DEBUG_PLY_PATH, ".pcd");
 
 		DEBUG_MAX_INDEX = (DEBUG_IMG_FILES.size() < DEBUG_PLY_FILES.size()) ? DEBUG_IMG_FILES.size() : DEBUG_PLY_FILES.size();
 		DEBUG_CURRENT_INDEX = 0;
@@ -8377,7 +8572,7 @@ int main(int argc, char* argv[])
 		demo_img = cv::imread("20250302_041440_568_TMini_Image.jpg", cv::IMREAD_COLOR);
 
 		pcl::PointCloud<pcl::PointXYZ>::Ptr pointCloud = std::make_shared<pcl::PointCloud <pcl::PointXYZ>>();
-		if (pcl::io::loadPLYFile<pcl::PointXYZ>("20250302_041440_568_TMini_Depth.ply", *pointCloud) == -1)
+		if (pcl::io::loadPLYFile<pcl::PointXYZ>("20250302_041440_568_TMini_Depth.pcd", *pointCloud) == -1)
 		{
 			std::cout << std::string("Couldn't read file by PLY ") << std::endl;
 			//return false;

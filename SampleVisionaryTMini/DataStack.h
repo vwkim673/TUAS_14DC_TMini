@@ -51,483 +51,483 @@ auto print_time2() -> std::string
 
 class DataStack
 {
-    public:
-        DataStack() = default;
-        ~DataStack() = default;
+public:
+    DataStack() = default;
+    ~DataStack() = default;
 
-        //Update
-        //returns true if new data is updated to stack.
-        auto Update_Stack(cv::Mat image, pcl::PointCloud<pcl::PointXYZ> pointcloud, std::chrono::system_clock::time_point ts) -> bool
+    //Update
+    //returns true if new data is updated to stack.
+    auto Update_Stack(cv::Mat image, pcl::PointCloud<pcl::PointXYZ> pointcloud, std::chrono::system_clock::time_point ts) -> bool
+    {
+        bool update_status = false;
+
+        //last updated is 1.
+        if (newStack_i == 1)
         {
-            bool update_status = false;
-
-            //last updated is 1.
-            if (newStack_i == 1)
+            //If currently data is retrieving data from stack2,
+            if (isReading2)
             {
-                //If currently data is retrieving data from stack2,
-                if (isReading2)
+                //Update1 again.make_tuple
+                try
                 {
-                    //Update1 again.make_tuple
+                    std::lock_guard<std::mutex> lock(mtx1);
                     try
                     {
-                        std::lock_guard<std::mutex> lock(mtx1);
-                        try
-                        {
-                            isWriting1 = true;
+                        isWriting1 = true;
 
-                            //Copy data to objects, then to tuple.
-                            cv::Mat stack_image = image.clone(); // Use clone to avoid dangling reference
-                            pcl::PointCloud<pcl::PointXYZ> stack_pointcloud;
-                            pcl::copyPointCloud(pointcloud, stack_pointcloud); // Use copy to avoid dangling reference
+                        //Copy data to objects, then to tuple.
+                        cv::Mat stack_image = image.clone(); // Use clone to avoid dangling reference
+                        pcl::PointCloud<pcl::PointXYZ> stack_pointcloud;
+                        pcl::copyPointCloud(pointcloud, stack_pointcloud); // Use copy to avoid dangling reference
 
-                            //Create tuple with data.
-                            d_tuple1 = std::make_tuple(image, pointcloud, ts);
+                        //Create tuple with data.
+                        d_tuple1 = std::make_tuple(image, pointcloud, ts);
 
-                            isUsed1 = false;
-                            isUpdated1 = true;
+                        isUsed1 = false;
+                        isUpdated1 = true;
 
-                            newStack_i = 1;
+                        newStack_i = 1;
 
-                            update_status = true;
-                            isAvailable1 = true;
-                            isEmpty1 = false;
-                            //std::cout << "Updated Stack1 because stack2 is being read : " << std::to_string(newStack_i) << std::endl;
+                        update_status = true;
+                        isAvailable1 = true;
+                        isEmpty1 = false;
+                        //std::cout << "Updated Stack1 because stack2 is being read : " << std::to_string(newStack_i) << std::endl;
 
-                            isWriting1 = false;
-                        }
-                        catch(const std::exception& e)
-                        {
-                            std::cerr << e.what() << '\n';
-                            update_status = false;
-                        }
+                        isWriting1 = false;
                     }
-                    catch (system_error& e)
+                    catch (const std::exception& e)
                     {
-                        //deadlock?
                         std::cerr << e.what() << '\n';
                         update_status = false;
                     }
-                    catch (...)
-                    {
-                        //deadlock unknown error
-                        std::cout << print_time2() << " unknown error from write mutex lock" << std::endl;
-                        update_status = false;
-                    }   
                 }
-                else
+                catch (system_error& e)
                 {
-                    //Update2.
-                    try
-                    {
-                        std::lock_guard<std::mutex> lock(mtx2);
-                        try
-                        {
-                            isWriting2 = true;
-
-                            //Copy data to objects, then to tuple.
-                            cv::Mat stack_image = image.clone(); // Use clone to avoid dangling reference
-                            pcl::PointCloud<pcl::PointXYZ> stack_pointcloud;
-                            pcl::copyPointCloud(pointcloud, stack_pointcloud); // Use copy to avoid dangling reference
-
-                            //Create tuple with data.
-                            d_tuple2 = std::make_tuple(image, pointcloud, ts);
-
-                            isUsed2 = false;
-                            isUpdated2 = true;
-
-                            newStack_i = 2;
-
-                            update_status = true;
-                            isAvailable2 = true;
-                            isEmpty2 = false;
-                            //std::cout << "Updated Stack2 : " << std::to_string(newStack_i) << std::endl;
-
-                            isWriting2 = false;
-                        }
-                        catch(const std::exception& e)
-                        {
-                            std::cerr << e.what() << '\n';
-							update_status = false;
-                        }
-                    }
-                    catch (system_error& e)
-                    {
-                        //deadlock?
-                        std::cerr << e.what() << '\n';
-						update_status = false;
-                    }
-                    catch (...)
-                    {
-                        //deadlock unknown error
-                        std::cout << print_time2() << " unknown error from write mutex lock" << std::endl;
-                        update_status = false;
-                    }
+                    //deadlock?
+                    std::cerr << e.what() << '\n';
+                    update_status = false;
+                }
+                catch (...)
+                {
+                    //deadlock unknown error
+                    std::cout << print_time2() << " unknown error from write mutex lock" << std::endl;
+                    update_status = false;
                 }
             }
             else
             {
-                if (isReading1)
+                //Update2.
+                try
                 {
-                    //Update2 again.
+                    std::lock_guard<std::mutex> lock(mtx2);
                     try
                     {
-                        std::lock_guard<std::mutex> lock(mtx2);
-                        try
-                        {
-                            isWriting2 = true;
+                        isWriting2 = true;
 
-                            //Copy data to objects, then to tuple.
-                            cv::Mat stack_image = image.clone(); // Use clone to avoid dangling reference
-                            pcl::PointCloud<pcl::PointXYZ> stack_pointcloud;
-                            pcl::copyPointCloud(pointcloud, stack_pointcloud); // Use copy to avoid dangling reference
+                        //Copy data to objects, then to tuple.
+                        cv::Mat stack_image = image.clone(); // Use clone to avoid dangling reference
+                        pcl::PointCloud<pcl::PointXYZ> stack_pointcloud;
+                        pcl::copyPointCloud(pointcloud, stack_pointcloud); // Use copy to avoid dangling reference
 
-                            //Create tuple with data.
-                            d_tuple2 = std::make_tuple(image, pointcloud, ts);
+                        //Create tuple with data.
+                        d_tuple2 = std::make_tuple(image, pointcloud, ts);
 
-                            isUsed2 = false;
-                            isUpdated2 = true;
+                        isUsed2 = false;
+                        isUpdated2 = true;
 
-                            newStack_i = 2;
+                        newStack_i = 2;
 
-                            update_status = true;
-                            isAvailable2 = true;
-                            isEmpty2 = false;
-                            //std::cout << "Updated Stack2 because stack1 is being read : " << std::to_string(newStack_i) << std::endl;
+                        update_status = true;
+                        isAvailable2 = true;
+                        isEmpty2 = false;
+                        //std::cout << "Updated Stack2 : " << std::to_string(newStack_i) << std::endl;
 
-                            isWriting2 = false;
-                        }
-                        catch(const std::exception& e)
-                        {
-                            std::cerr << e.what() << '\n';
-							update_status = false;
-                        }
+                        isWriting2 = false;
                     }
-                    catch (system_error& e)
+                    catch (const std::exception& e)
                     {
-                        //deadlock?
                         std::cerr << e.what() << '\n';
-						update_status = false;
+                        update_status = false;
                     }
-                    catch (...)
-                    {
-                        //deadlock unknown error
-                        std::cout << "unknown error from write mutex lock" << std::endl;
-						update_status = false;
-                    }   
                 }
-                else
+                catch (system_error& e)
                 {
-                    //Update1.
-                    try
-                    {
-                        std::lock_guard<std::mutex> lock(mtx1);
-                        try
-                        {
-                            isWriting1 = true;
-
-                            //Copy data to objects, then to tuple.
-                            cv::Mat stack_image = image.clone(); // Use clone to avoid dangling reference
-                            pcl::PointCloud<pcl::PointXYZ> stack_pointcloud;
-                            pcl::copyPointCloud(pointcloud, stack_pointcloud); // Use copy to avoid dangling reference
-
-                            //Create tuple with data.
-                            d_tuple1 = std::make_tuple(image, pointcloud, ts);
-
-                            isUsed1 = false;
-                            isUpdated1 = true;
-
-                            newStack_i = 1;
-
-                            update_status = true;
-                            isAvailable1 = true;
-                            isEmpty1 = false;
-                            //std::cout << "Updated Stack1 : " << std::to_string(newStack_i) << std::endl;
-
-                            isWriting1 = false;
-                        }
-                        catch(const std::exception& e)
-                        {
-                            std::cerr << e.what() << '\n';
-							update_status = false;
-                        }
-                    }
-                    catch (system_error& e)
-                    {
-                        //deadlock?
-                        std::cerr << e.what() << '\n';
-						update_status = false;
-                    }
-                    catch (...)
-                    {
-                        //deadlock unknown error
-                        std::cout << "unknown error from write mutex lock" << std::endl;
-						update_status = false;
-                    }
+                    //deadlock?
+                    std::cerr << e.what() << '\n';
+                    update_status = false;
+                }
+                catch (...)
+                {
+                    //deadlock unknown error
+                    std::cout << print_time2() << " unknown error from write mutex lock" << std::endl;
+                    update_status = false;
                 }
             }
+        }
+        else
+        {
+            if (isReading1)
+            {
+                //Update2 again.
+                try
+                {
+                    std::lock_guard<std::mutex> lock(mtx2);
+                    try
+                    {
+                        isWriting2 = true;
 
-            return update_status;
+                        //Copy data to objects, then to tuple.
+                        cv::Mat stack_image = image.clone(); // Use clone to avoid dangling reference
+                        pcl::PointCloud<pcl::PointXYZ> stack_pointcloud;
+                        pcl::copyPointCloud(pointcloud, stack_pointcloud); // Use copy to avoid dangling reference
+
+                        //Create tuple with data.
+                        d_tuple2 = std::make_tuple(image, pointcloud, ts);
+
+                        isUsed2 = false;
+                        isUpdated2 = true;
+
+                        newStack_i = 2;
+
+                        update_status = true;
+                        isAvailable2 = true;
+                        isEmpty2 = false;
+                        //std::cout << "Updated Stack2 because stack1 is being read : " << std::to_string(newStack_i) << std::endl;
+
+                        isWriting2 = false;
+                    }
+                    catch (const std::exception& e)
+                    {
+                        std::cerr << e.what() << '\n';
+                        update_status = false;
+                    }
+                }
+                catch (system_error& e)
+                {
+                    //deadlock?
+                    std::cerr << e.what() << '\n';
+                    update_status = false;
+                }
+                catch (...)
+                {
+                    //deadlock unknown error
+                    std::cout << "unknown error from write mutex lock" << std::endl;
+                    update_status = false;
+                }
+            }
+            else
+            {
+                //Update1.
+                try
+                {
+                    std::lock_guard<std::mutex> lock(mtx1);
+                    try
+                    {
+                        isWriting1 = true;
+
+                        //Copy data to objects, then to tuple.
+                        cv::Mat stack_image = image.clone(); // Use clone to avoid dangling reference
+                        pcl::PointCloud<pcl::PointXYZ> stack_pointcloud;
+                        pcl::copyPointCloud(pointcloud, stack_pointcloud); // Use copy to avoid dangling reference
+
+                        //Create tuple with data.
+                        d_tuple1 = std::make_tuple(image, pointcloud, ts);
+
+                        isUsed1 = false;
+                        isUpdated1 = true;
+
+                        newStack_i = 1;
+
+                        update_status = true;
+                        isAvailable1 = true;
+                        isEmpty1 = false;
+                        //std::cout << "Updated Stack1 : " << std::to_string(newStack_i) << std::endl;
+
+                        isWriting1 = false;
+                    }
+                    catch (const std::exception& e)
+                    {
+                        std::cerr << e.what() << '\n';
+                        update_status = false;
+                    }
+                }
+                catch (system_error& e)
+                {
+                    //deadlock?
+                    std::cerr << e.what() << '\n';
+                    update_status = false;
+                }
+                catch (...)
+                {
+                    //deadlock unknown error
+                    std::cout << "unknown error from write mutex lock" << std::endl;
+                    update_status = false;
+                }
+            }
         }
 
-        //Retrieve
-        //returns true if unused recent data is returned.
-        //returns false if no valid recent data is returned.
-        auto Retrieve_Stack(cv::Mat& image, pcl::PointCloud<pcl::PointXYZ>& pointcloud, std::chrono::system_clock::time_point& ts) -> bool
+        return update_status;
+    }
+
+    //Retrieve
+    //returns true if unused recent data is returned.
+    //returns false if no valid recent data is returned.
+    auto Retrieve_Stack(cv::Mat& image, pcl::PointCloud<pcl::PointXYZ>& pointcloud, std::chrono::system_clock::time_point& ts) -> bool
+    {
+        bool retrieve_status = false;
+
+        if (newStack_i == 1)
         {
-            bool retrieve_status = false;
-
-            if (newStack_i == 1)
+            if (isWriting1)
             {
-                if (isWriting1)
+                //read from stack 2.
+                if (!isUsed2 && isUpdated2 && isAvailable2)
                 {
-                    //read from stack 2.
-                    if (!isUsed2 && isUpdated2 && isAvailable2)
+                    try
                     {
+                        std::lock_guard<std::mutex> lg(mtx2);
                         try
                         {
-                            std::lock_guard<std::mutex> lg (mtx2);
-                            try
-                            {
-                                isReading2 = true;
+                            isReading2 = true;
 
-                                //Copy data to reference objects.
-								cv::Mat stack_image = std::get<0>(d_tuple2);
-								pcl::PointCloud<pcl::PointXYZ> stack_pointcloud = std::get<1>(d_tuple2);
-								std::chrono::system_clock::time_point stack_ts = std::get<2>(d_tuple2);
-								
-                                //Assign to output parameters.
-								image = stack_image.clone(); // Use clone to avoid dangling reference
-								pcl::copyPointCloud(stack_pointcloud, pointcloud); // Use copy to avoid dangling reference
-								ts = stack_ts;
+                            //Copy data to reference objects.
+                            cv::Mat stack_image = std::get<0>(d_tuple2);
+                            pcl::PointCloud<pcl::PointXYZ> stack_pointcloud = std::get<1>(d_tuple2);
+                            std::chrono::system_clock::time_point stack_ts = std::get<2>(d_tuple2);
 
-                                //image = std::get<0>(d_tuple2);
-                                //pointcloud = std::get<1>(d_tuple2);
-                                //ts = std::get<2>(d_tuple2);
+                            //Assign to output parameters.
+                            image = stack_image.clone(); // Use clone to avoid dangling reference
+                            pcl::copyPointCloud(stack_pointcloud, pointcloud); // Use copy to avoid dangling reference
+                            ts = stack_ts;
 
-                                isUsed2 = true;
-                                isUpdated2 = false;
-                                retrieve_status = true;
+                            //image = std::get<0>(d_tuple2);
+                            //pointcloud = std::get<1>(d_tuple2);
+                            //ts = std::get<2>(d_tuple2);
 
-                                //std::cout <<  print_time2() << " Reading from stack2" << std::endl;
+                            isUsed2 = true;
+                            isUpdated2 = false;
+                            retrieve_status = true;
 
-                                isReading2 = false;
-                            }
-                            catch(const std::exception& e)
-                            {
-                                std::cerr << e.what() << '\n';
-								retrieve_status = false;
-                            } 
+                            //std::cout <<  print_time2() << " Reading from stack2" << std::endl;
+
+                            isReading2 = false;
                         }
-                        catch(const std::exception& e)
+                        catch (const std::exception& e)
                         {
                             std::cerr << e.what() << '\n';
                             retrieve_status = false;
                         }
                     }
-                    else
+                    catch (const std::exception& e)
                     {
-                        //std::cout << "Can't read from both stack 1 and 2" << std::endl;
-                        //put empty data.
-                        image = cv::Mat();
-						pointcloud = pcl::PointCloud<pcl::PointXYZ>();
-						ts = std::chrono::system_clock::now();
-						retrieve_status = false;
-                    }
-                }
-                else
-                {
-                    //Read from stack 1.
-                    if (!isUsed1 && isUpdated1 && isAvailable1)
-                    {
-                        try
-                        {
-                            std::lock_guard<std::mutex> lg (mtx1);
-                            try
-                            {
-                                isReading1 = true;
-
-                                //Copy data to reference objects.
-                                cv::Mat stack_image = std::get<0>(d_tuple1);
-                                pcl::PointCloud<pcl::PointXYZ> stack_pointcloud = std::get<1>(d_tuple1);
-                                std::chrono::system_clock::time_point stack_ts = std::get<2>(d_tuple1);
-
-                                //Assign to output parameters.
-                                image = stack_image.clone(); // Use clone to avoid dangling reference
-                                pcl::copyPointCloud(stack_pointcloud, pointcloud); // Use copy to avoid dangling reference
-                                ts = stack_ts;
-
-                                isUsed1 = true;
-                                isUpdated1 = false;
-                                retrieve_status = true;
-
-                                //std::cout <<  print_time2() << " Reading from stack1" << std::endl;
-
-                                isReading1 = false;
-                            }
-                            catch(const std::exception& e)
-                            {
-                                std::cerr << e.what() << '\n';
-                                retrieve_status = false;
-                            } 
-                        }
-                        catch(const std::exception& e)
-                        {
-                            std::cerr << e.what() << '\n';
-                            retrieve_status = false;
-                        }
-                    }
-                    else
-                    {
-                        //std::cout << "Can't read from both stack 1 and 2" << std::endl;
-                        //put empty data.
-                        image = cv::Mat();
-                        pointcloud = pcl::PointCloud<pcl::PointXYZ>();
-                        ts = std::chrono::system_clock::now();
-                        retrieve_status = false;
-                    }
-                }
-            }
-            else
-            {
-                 if (isWriting2)
-                {
-                    //read from stack 1.
-                    if (!isUsed1 && isAvailable1)
-                    {
-                        try
-                        {
-                            std::lock_guard<std::mutex> lg (mtx1);
-                            try
-                            {
-                                isReading1 = true;
-
-                                //Copy data to reference objects.
-                                cv::Mat stack_image = std::get<0>(d_tuple1);
-                                pcl::PointCloud<pcl::PointXYZ> stack_pointcloud = std::get<1>(d_tuple1);
-                                std::chrono::system_clock::time_point stack_ts = std::get<2>(d_tuple1);
-
-                                //Assign to output parameters.
-                                image = stack_image.clone(); // Use clone to avoid dangling reference
-                                pcl::copyPointCloud(stack_pointcloud, pointcloud); // Use copy to avoid dangling reference
-                                ts = stack_ts;
-
-                                isUsed1 = true;
-                                isUpdated1 = false;
-                                retrieve_status = true;
-
-                                //std::cout <<  print_time2() << " Reading from stack1" << std::endl;
-
-                                isReading1 = false;
-                            }
-                            catch(const std::exception& e)
-                            {
-                                std::cerr << e.what() << '\n';
-                                retrieve_status = false;
-                            } 
-                        }
-                        catch(const std::exception& e)
-                        {
-                            std::cerr << e.what() << '\n';
-                            retrieve_status = false;
-                        }
-                    }
-                    else
-                    {
-                        //std::cout << "Can't read from both stack 1 and 2" << std::endl;
-                        //put empty data.
-                        image = cv::Mat();
-                        pointcloud = pcl::PointCloud<pcl::PointXYZ>();
-                        ts = std::chrono::system_clock::now();
+                        std::cerr << e.what() << '\n';
                         retrieve_status = false;
                     }
                 }
                 else
                 {
-                    //Read from stack 2.
-					 if (!isUsed2 && isAvailable2)
+                    //std::cout << "Can't read from both stack 1 and 2" << std::endl;
+                    //put empty data.
+                    image = cv::Mat();
+                    pointcloud = pcl::PointCloud<pcl::PointXYZ>();
+                    ts = std::chrono::system_clock::now();
+                    retrieve_status = false;
+                }
+            }
+            else
+            {
+                //Read from stack 1.
+                if (!isUsed1 && isUpdated1 && isAvailable1)
+                {
+                    try
                     {
+                        std::lock_guard<std::mutex> lg(mtx1);
                         try
                         {
-                            std::lock_guard<std::mutex> lg (mtx2);
-                            try
-                            {
-                                isReading2 = true;
+                            isReading1 = true;
 
-                                //Copy data to reference objects.
-                                cv::Mat stack_image = std::get<0>(d_tuple2);
-                                pcl::PointCloud<pcl::PointXYZ> stack_pointcloud = std::get<1>(d_tuple2);
-                                std::chrono::system_clock::time_point stack_ts = std::get<2>(d_tuple2);
+                            //Copy data to reference objects.
+                            cv::Mat stack_image = std::get<0>(d_tuple1);
+                            pcl::PointCloud<pcl::PointXYZ> stack_pointcloud = std::get<1>(d_tuple1);
+                            std::chrono::system_clock::time_point stack_ts = std::get<2>(d_tuple1);
 
-                                //Assign to output parameters.
-                                image = stack_image.clone(); // Use clone to avoid dangling reference
-                                pcl::copyPointCloud(stack_pointcloud, pointcloud); // Use copy to avoid dangling reference
-                                ts = stack_ts;
+                            //Assign to output parameters.
+                            image = stack_image.clone(); // Use clone to avoid dangling reference
+                            pcl::copyPointCloud(stack_pointcloud, pointcloud); // Use copy to avoid dangling reference
+                            ts = stack_ts;
 
-                                isUsed2 = true;
-                                isUpdated2 = false;
-                                retrieve_status = true;
+                            isUsed1 = true;
+                            isUpdated1 = false;
+                            retrieve_status = true;
 
-                                //std::cout <<  print_time2() << " Reading from stack2" << std::endl;
+                            //std::cout <<  print_time2() << " Reading from stack1" << std::endl;
 
-                                isReading2 = false;
-                            }
-                            catch(const std::exception& e)
-                            {
-                                std::cerr << e.what() << '\n';
-                                retrieve_status = false;
-                            } 
+                            isReading1 = false;
                         }
-                        catch(const std::exception& e)
+                        catch (const std::exception& e)
                         {
                             std::cerr << e.what() << '\n';
                             retrieve_status = false;
                         }
                     }
-                    else
+                    catch (const std::exception& e)
                     {
-                         //std::cout << "Can't read from both stack 1 and 2" << std::endl;
-                         //put empty data.
-                         image = cv::Mat();
-                         pointcloud = pcl::PointCloud<pcl::PointXYZ>();
-                         ts = std::chrono::system_clock::now();
-                         retrieve_status = false;
+                        std::cerr << e.what() << '\n';
+                        retrieve_status = false;
                     }
-                }          
+                }
+                else
+                {
+                    //std::cout << "Can't read from both stack 1 and 2" << std::endl;
+                    //put empty data.
+                    image = cv::Mat();
+                    pointcloud = pcl::PointCloud<pcl::PointXYZ>();
+                    ts = std::chrono::system_clock::now();
+                    retrieve_status = false;
+                }
             }
-
-            return retrieve_status;
         }
-
-        auto Clear_Stack() -> void
+        else
         {
-            d_tuple1 = std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point>();
-            d_tuple2 = std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point>();
+            if (isWriting2)
+            {
+                //read from stack 1.
+                if (!isUsed1 && isAvailable1)
+                {
+                    try
+                    {
+                        std::lock_guard<std::mutex> lg(mtx1);
+                        try
+                        {
+                            isReading1 = true;
 
-            isEmpty1 = true;
-            isEmpty2 = true;
-            isAvailable1 = false;
-            isAvailable2 = false;
+                            //Copy data to reference objects.
+                            cv::Mat stack_image = std::get<0>(d_tuple1);
+                            pcl::PointCloud<pcl::PointXYZ> stack_pointcloud = std::get<1>(d_tuple1);
+                            std::chrono::system_clock::time_point stack_ts = std::get<2>(d_tuple1);
+
+                            //Assign to output parameters.
+                            image = stack_image.clone(); // Use clone to avoid dangling reference
+                            pcl::copyPointCloud(stack_pointcloud, pointcloud); // Use copy to avoid dangling reference
+                            ts = stack_ts;
+
+                            isUsed1 = true;
+                            isUpdated1 = false;
+                            retrieve_status = true;
+
+                            //std::cout <<  print_time2() << " Reading from stack1" << std::endl;
+
+                            isReading1 = false;
+                        }
+                        catch (const std::exception& e)
+                        {
+                            std::cerr << e.what() << '\n';
+                            retrieve_status = false;
+                        }
+                    }
+                    catch (const std::exception& e)
+                    {
+                        std::cerr << e.what() << '\n';
+                        retrieve_status = false;
+                    }
+                }
+                else
+                {
+                    //std::cout << "Can't read from both stack 1 and 2" << std::endl;
+                    //put empty data.
+                    image = cv::Mat();
+                    pointcloud = pcl::PointCloud<pcl::PointXYZ>();
+                    ts = std::chrono::system_clock::now();
+                    retrieve_status = false;
+                }
+            }
+            else
+            {
+                //Read from stack 2.
+                if (!isUsed2 && isAvailable2)
+                {
+                    try
+                    {
+                        std::lock_guard<std::mutex> lg(mtx2);
+                        try
+                        {
+                            isReading2 = true;
+
+                            //Copy data to reference objects.
+                            cv::Mat stack_image = std::get<0>(d_tuple2);
+                            pcl::PointCloud<pcl::PointXYZ> stack_pointcloud = std::get<1>(d_tuple2);
+                            std::chrono::system_clock::time_point stack_ts = std::get<2>(d_tuple2);
+
+                            //Assign to output parameters.
+                            image = stack_image.clone(); // Use clone to avoid dangling reference
+                            pcl::copyPointCloud(stack_pointcloud, pointcloud); // Use copy to avoid dangling reference
+                            ts = stack_ts;
+
+                            isUsed2 = true;
+                            isUpdated2 = false;
+                            retrieve_status = true;
+
+                            //std::cout <<  print_time2() << " Reading from stack2" << std::endl;
+
+                            isReading2 = false;
+                        }
+                        catch (const std::exception& e)
+                        {
+                            std::cerr << e.what() << '\n';
+                            retrieve_status = false;
+                        }
+                    }
+                    catch (const std::exception& e)
+                    {
+                        std::cerr << e.what() << '\n';
+                        retrieve_status = false;
+                    }
+                }
+                else
+                {
+                    //std::cout << "Can't read from both stack 1 and 2" << std::endl;
+                    //put empty data.
+                    image = cv::Mat();
+                    pointcloud = pcl::PointCloud<pcl::PointXYZ>();
+                    ts = std::chrono::system_clock::now();
+                    retrieve_status = false;
+                }
+            }
         }
 
-        auto Stack_Ready() -> bool
-        {
-			if (isAvailable1 && isAvailable2) return true;
-			else return false;	
-        }
+        return retrieve_status;
+    }
 
-    private:
-        bool isReading1 = false, isReading2 = false;
-        bool isWriting1 = false, isWriting2 = false;
-        bool isUsed1 = false, isUsed2 = false;
-        bool isUpdated1 = false, isUpdated2 = false;
-        bool isEmpty1 = false, isEmpty2 = false;
-        int newStack_i = 1;
-        bool isAvailable1 = false, isAvailable2 = false;
- 
-        std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point> d_tuple1 = std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point>();
-        std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point> d_tuple2 = std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point>();
+    auto Clear_Stack() -> void
+    {
+        d_tuple1 = std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point>();
+        d_tuple2 = std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point>();
 
-        std::mutex mtx1, mtx2;
+        isEmpty1 = true;
+        isEmpty2 = true;
+        isAvailable1 = false;
+        isAvailable2 = false;
+    }
+
+    auto Stack_Ready() -> bool
+    {
+        if (isAvailable1 && isAvailable2) return true;
+        else return false;
+    }
+
+private:
+    bool isReading1 = false, isReading2 = false;
+    bool isWriting1 = false, isWriting2 = false;
+    bool isUsed1 = false, isUsed2 = false;
+    bool isUpdated1 = false, isUpdated2 = false;
+    bool isEmpty1 = false, isEmpty2 = false;
+    int newStack_i = 1;
+    bool isAvailable1 = false, isAvailable2 = false;
+
+    std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point> d_tuple1 = std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point>();
+    std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point> d_tuple2 = std::tuple<cv::Mat, pcl::PointCloud<pcl::PointXYZ>, std::chrono::system_clock::time_point>();
+
+    std::mutex mtx1, mtx2;
 };
 class DataStack_RGB
 {
@@ -540,7 +540,7 @@ public:
     auto Update_Stack(cv::Mat image, std::chrono::system_clock::time_point ts) -> bool
     {
         bool update_status = false;
-        std::tuple<cv::Mat, std::chrono::system_clock::time_point> dTuple = std::make_tuple(image,ts);
+        std::tuple<cv::Mat, std::chrono::system_clock::time_point> dTuple = std::make_tuple(image, ts);
 
         //last updated is 1.
         if (newStack_i == 1)
